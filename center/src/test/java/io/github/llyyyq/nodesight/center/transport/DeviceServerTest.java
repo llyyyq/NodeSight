@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -96,7 +97,7 @@ class DeviceServerTest {
 
     @Test
     void d01InvalidPayloadNeverConsumesCode() throws Exception {
-        for (String body : List.of("{}", BODY + "{}", BODY.replace("linux", "mac"),
+        for (String body : List.of("", " ", "null", "{}", BODY + "{}", BODY.replace("linux", "mac"),
                 BODY.replace("linux", "linux\",\"platform\":\"windows"),
                 BODY.replace("cpu", "0cpu"), BODY.replace("cpu", "CPU"), BODY.replace("cpu", "a中"),
                 BODY.replace("cpu", "a".repeat(33)), BODY.replace("cpu", "cpu\",\"cpu"),
@@ -302,6 +303,33 @@ class DeviceServerTest {
                 .getResponse().statusCode());
     }
 
+    @Test
+    void d03CloseDuringConnectCleansOnlyTheLateHandle() throws Exception {
+        var entered = new CompletableFuture<Session>();
+        var release = new CompletableFuture<Void>();
+        access.beforeReturn = session -> {
+            entered.complete(session);
+            release.orTimeout(10, TimeUnit.SECONDS).join();
+        };
+        var original = open();
+        var late = entered.get(5, TimeUnit.SECONDS);
+        try {
+            var closeOriginal = access.close;
+            access.beforeReturn = session -> {};
+            var replacement = connected();
+            closeOriginal.run();
+            original.expectClosed();
+            release.complete(null);
+            assertSame(late, access.disconnected.poll(5, TimeUnit.SECONDS));
+            replacement.send(heartbeat(access.current));
+            assertEquals("ACTIVE", replacement.read().path("state").asText());
+            assertSame(access.current, access.beats.poll());
+            assertTrue(access.disconnected.isEmpty());
+        } finally {
+            release.complete(null);
+        }
+    }
+
     private static final class FakeAccess implements DeviceAccess {
         volatile String platform;
         volatile List<String> capabilities;
@@ -310,6 +338,7 @@ class DeviceServerTest {
         volatile Runnable close;
         volatile boolean fail;
         volatile boolean denyConnect;
+        volatile Consumer<Session> beforeReturn = session -> {};
         volatile int checks;
         final BlockingQueue<Session> disconnected = new LinkedBlockingQueue<>();
         final BlockingQueue<Session> beats = new LinkedBlockingQueue<>();
@@ -342,8 +371,10 @@ class DeviceServerTest {
                 return Optional.empty();
             }
             close = closeConnection;
-            current = new Session(id, UUID.randomUUID());
-            return Optional.of(current);
+            var session = new Session(id, UUID.randomUUID());
+            current = session;
+            beforeReturn.accept(session);
+            return Optional.of(session);
         }
 
         @Override

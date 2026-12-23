@@ -46,20 +46,47 @@ final class DeviceRoutes {
         routes.ws(SESSION_PATH, ws -> {
             ws.onConnect(this::connect);
             ws.onMessage(this::heartbeat);
-            ws.onBinaryMessage(ctx -> ctx.closeSession(1003, "Text required"));
-            ws.onError(ctx -> ctx.closeSession(1011, "Connection failed"));
-            ws.onClose(ctx -> {
-                Session session = ctx.attribute(HANDLE);
-                if (session != null) {
-                    try {
-                        access.disconnect(session);
-                    } catch (RuntimeException failure) {
-                        System.getLogger(DeviceRoutes.class.getName()).log(System.Logger.Level.WARNING,
-                                "Device disconnect failed");
-                    }
-                }
-            });
+            ws.onBinaryMessage(ctx -> close(ctx, 1003, "Text required"));
+            ws.onError(ctx -> close(ctx, 1011, "Connection failed"));
+            ws.onClose(this::disconnect);
         });
+    }
+
+    // 关闭可能早于 connect 返回。交接句柄时只锁本连接，外部回调在锁外执行。
+    private static final class Connection {
+        private volatile Session session;
+        private boolean closed;
+
+        synchronized boolean attach(Session handle) {
+            if (closed) {
+                return false;
+            }
+            session = handle;
+            return true;
+        }
+
+        synchronized Session detach() {
+            closed = true;
+            var handle = session;
+            session = null;
+            return handle;
+        }
+    }
+
+    private void disconnect(WsContext ctx) {
+        Connection connection = ctx.attribute(HANDLE);
+        disconnect(connection.detach());
+    }
+
+    private void disconnect(Session session) {
+        if (session != null) {
+            try {
+                access.disconnect(session);
+            } catch (RuntimeException failure) {
+                System.getLogger(DeviceRoutes.class.getName()).log(System.Logger.Level.WARNING,
+                        "Device disconnect failed");
+            }
+        }
     }
 
     private static String unique(Context ctx, String name, int status) {
@@ -144,6 +171,7 @@ final class DeviceRoutes {
         if (!accepted) {
             throw new HttpResponseException(401);
         }
+        ctx.attribute(HANDLE, new Connection());
     }
 
     private void connect(WsContext ctx) {
@@ -155,7 +183,11 @@ final class DeviceRoutes {
                 return;
             }
             var session = result.get();
-            ctx.attribute(HANDLE, session);
+            Connection connection = ctx.attribute(HANDLE);
+            if (!connection.attach(session)) {
+                disconnect(session);
+                return;
+            }
             ctx.send(JSON.writeValueAsString(Map.of("type", "connected", "deviceId", session.deviceId(),
                     "sessionId", session.sessionId())));
         } catch (IOException | RuntimeException failure) {
@@ -165,7 +197,8 @@ final class DeviceRoutes {
 
     private void heartbeat(WsMessageContext ctx) {
         try {
-            Session session = ctx.attribute(HANDLE);
+            Connection connection = ctx.attribute(HANDLE);
+            Session session = connection.session;
             JsonNode body = JSON.readTree(ctx.message());
             if (session == null || body.size() != 3 || !"heartbeat".equals(body.path("type").textValue())
                     || !session.deviceId().equals(body.path("deviceId").textValue())
@@ -184,8 +217,13 @@ final class DeviceRoutes {
         }
     }
 
-    private static void reject(WsContext ctx) {
-        ctx.closeSession(1008, "Session rejected");
+    private void reject(WsContext ctx) {
+        close(ctx, 1008, "Session rejected");
+    }
+
+    private void close(WsContext ctx, int code, String reason) {
+        disconnect(ctx);
+        ctx.closeSession(code, reason);
     }
 
     // 仅监听回环地址，每个入口共用一份计数，避免按未认证身份分配内存。

@@ -16,6 +16,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.net.http.WebSocketHandshakeException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
@@ -41,30 +42,36 @@ class DeviceAccessIntegrationTest {
     }
 
     @Test
-    void invalidKeyStorePasswordLeavesNoListenerOrServerThreads(@TempDir Path directory) throws Exception {
+    void invalidKeyStoreLeavesNoListenerOrServerThreads(@TempDir Path directory) throws Exception {
+        var malformed = Files.writeString(directory.resolve("invalid.p12"), "invalid");
+        try (var registry = DeviceRegistry.open(directory.resolve("devices.db"))) {
+            assertStartupRejected(registry, certificate.keyStore(), "incorrect");
+            assertStartupRejected(registry, malformed, certificate.password());
+        }
+    }
+
+    private void assertStartupRejected(DeviceRegistry registry, Path keyStore, String password) throws Exception {
         var loopback = InetAddress.getByName("127.0.0.1");
         int port;
         try (var probe = new ServerSocket(0, 1, loopback)) {
             port = probe.getLocalPort();
         }
-        try (var registry = DeviceRegistry.open(directory.resolve("devices.db"))) {
-            var before = Thread.getAllStackTraces().keySet();
-            assertThrows(RuntimeException.class, () -> {
-                try (var ignored = DeviceServer.start(registry, certificate.keyStore(), "incorrect", port)) {
-                    // 即使错误配置意外启动也要释放监听端口。
-                }
-            });
-            try (var probe = new ServerSocket(port, 1, loopback)) {
-                assertEquals(port, probe.getLocalPort());
+        var before = Thread.getAllStackTraces().keySet();
+        assertThrows(RuntimeException.class, () -> {
+            try (var ignored = DeviceServer.start(registry, keyStore, password, port)) {
+                // 即使错误配置意外启动也要释放监听端口。
             }
-            for (var entry : Thread.getAllStackTraces().entrySet()) {
-                var thread = entry.getKey();
-                boolean serverThread = Arrays.stream(entry.getValue()).map(StackTraceElement::getClassName)
-                        .anyMatch(name -> name.startsWith("org.eclipse.jetty.") || name.startsWith("io.javalin."));
-                if (!before.contains(thread) && serverThread) {
-                    thread.join(Duration.ofSeconds(2));
-                    assertFalse(thread.isAlive(), thread.getName());
-                }
+        });
+        try (var probe = new ServerSocket(port, 1, loopback)) {
+            assertEquals(port, probe.getLocalPort());
+        }
+        for (var entry : Thread.getAllStackTraces().entrySet()) {
+            var thread = entry.getKey();
+            boolean serverThread = Arrays.stream(entry.getValue()).map(StackTraceElement::getClassName)
+                    .anyMatch(name -> name.startsWith("org.eclipse.jetty.") || name.startsWith("io.javalin."));
+            if (!before.contains(thread) && serverThread) {
+                thread.join(Duration.ofSeconds(2));
+                assertFalse(thread.isAlive(), thread.getName());
             }
         }
     }
