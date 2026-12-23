@@ -79,7 +79,7 @@ $keys = Join-Path $homeDir 'center.p12'
 | 条件 | 状态 |
 |---|---|
 | 从未收到有效心跳 | `WAITING_FOR_HEARTBEAT` |
-| 重启前有心跳，重启后未满 30 秒且尚未收到新心跳 | `RECOVERING` |
+| 重启前有心跳，服务重新就绪后未满 30 秒且尚未收到新心跳 | `RECOVERING` |
 | 本次启动后最后一次有效心跳未满 30 秒，来自当前会话 | `ONLINE` |
 | 本次启动后最后一次有效心跳未满 30 秒，原连接已断开或被替换 | `WAITING_FOR_HEARTBEAT` |
 | 本次启动的最后心跳已满 30 秒，或重启确认期满仍未收到新心跳 | `REPORT_TIMEOUT` |
