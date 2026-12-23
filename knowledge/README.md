@@ -5,7 +5,7 @@
 ## 当前实现状态
 
 - **已实现**　[文档检查工具](../tools/check-docs.mjs)。它检查路径、标题、索引、验收编号和共享记忆。修改检查逻辑后用 `node --test tools/check-docs.test.mjs` 运行[交接回归测试](../tools/check-docs.test.mjs)。
-- **设计与样例**　[产品需求](../docs/requirements.md)、[架构](../docs/architecture.md)、[契约](../contracts/README.md)和 [CPU 样例](../contracts/examples/metric-v1.json)。样例可用于设计测试，不能证明设备已能上报。
+- **设计与样例**　[产品需求](../docs/requirements.md)、[架构](../docs/architecture.md)、[技术选型](../docs/technology-selection.md)、[契约](../contracts/README.md)和 [CPU 样例](../contracts/examples/metric-v1.json)。[体积与容量实测](../docs/technology-selection.md#体积与容量实测)仅覆盖裁剪运行时与模拟数据，整机[性能预算](../docs/technology-selection.md#性能预算)待验证。
 - **规划**　下表的业务包和构建单元尚无源码、构建入口或自动化业务测试。名称按[仓库布局](../docs/architecture.md#仓库布局)解释。用当前检出的文件核对，发现差异以实际文件为准并指出索引过期。
 
 ## 选取上下文

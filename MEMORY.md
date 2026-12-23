@@ -2,7 +2,7 @@
 
 ## 当前进度
 
-M1a 首个试点为 Java 中心 `center.device` 的心跳与会话隔离，**尚未开工**。当前只有[设计、样例与文档检查](knowledge/README.md#当前实现状态)。开始此项开发时，先建立最小可运行的测试入口，用可控时钟复现下列场景。
+M1 的[技术选型](docs/technology-selection.md)已确定。首个试点为 Java 中心 `center.device` 的心跳与会话隔离，[业务代码尚未开工](knowledge/README.md#当前实现状态)。开始开发时先建立最小测试入口，用可控时钟复现下列场景。
 
 ## 未完成事项
 
@@ -17,11 +17,12 @@ M1a 首个试点为 Java 中心 `center.device` 的心跳与会话隔离，**尚
 
 ## 延期事项
 
-- M1a 首次联调前，落实[框架、构建、传输和存储选择](docs/architecture.md#当前取舍)，补齐[双端契约测试](contracts/README.md#兼容性检查)。
+- M1a 首次联调前固定依赖版本，补齐[双端契约测试](contracts/README.md#兼容性检查)。联调时记录发行包体积、常驻内存、CPU 和上报延迟的实测基线。
 - M1b 实现 CPU 告警前，明确[窗口对齐与同一时段多点取舍](knowledge/README.md#选取上下文)。
 - 并行开发或频繁改需求导致规格冲突、跨模块变更难以追踪时，再选一个功能评估 OpenSpec。Superpowers 可由开发者自行选用。
 
 ## 长期约定
 
+- 保持系统小而精巧、性能好。增加常驻组件或依赖时，说明收益并按[性能预算](docs/technology-selection.md#性能预算)比较前后开销。
 - [项目架构](docs/architecture.md#当前取舍)以 Java 中心为主。[跨模块约束](AGENTS.md#跨模块约束)包括本机诊断数据边界及设备授权。
 - 执行[变更与交接流程](CONTRIBUTING.md#变更与交接)，按 [dev → test → master](CONTRIBUTING.md#一次变更如何交付) 交付。清单只记录约定，实际工作范围以当前用户指令为准。

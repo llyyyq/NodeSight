@@ -11,6 +11,7 @@ NodeSight 是面向个人开发者的分布式系统监控与应用网络诊断�
 | 我想做什么 | 去哪里看 |
 |---|---|
 | 理解 Java 中心、两端采集程序和页面怎样协作 | [架构与数据流](docs/architecture.md) |
+| 查看首版技术选型、体积实测和性能目标 | [技术选型文档](docs/technology-selection.md) |
 | 核对一条消息由谁发送，哪些字段能离开本机 | [跨端契约](contracts/README.md) |
 | 写代码、补测试、处理错误 | [编码规范](docs/coding-standards.md) |
 | 增加文档、提交或合并变更 | [协作与文档规范](CONTRIBUTING.md) |

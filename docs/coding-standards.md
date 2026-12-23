@@ -1,6 +1,6 @@
 # NodeSight 编码规范
 
-适用于首版 Java 中心、平台采集端与页面。下文规定可审查的行为。具体框架和构建版本随各模块首次落地确定。目录边界见[架构](architecture.md)，消息含义见[契约](../contracts/README.md)。
+适用于首版 Java 中心、平台采集端与页面。下文规定可审查的行为。框架与构建基线见[技术选型](technology-selection.md#组件选择)，具体补丁版本由构建文件固定。目录边界见[架构](architecture.md)，消息含义见[契约](../contracts/README.md)。
 
 ## 通用约定
 
