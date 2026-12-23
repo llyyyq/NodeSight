@@ -11,17 +11,22 @@ import io.javalin.http.Context;
 import io.javalin.http.HttpResponseException;
 import io.javalin.websocket.WsContext;
 import io.javalin.websocket.WsMessageContext;
+import org.eclipse.jetty.websocket.api.Callback;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.regex.Pattern;
 
 final class DeviceRoutes {
     static final int MAX_BYTES = 4096;
+    private static final System.Logger LOG = System.getLogger(DeviceRoutes.class.getName());
     private static final String SESSION_PATH = "/api/v1/devices/session";
     private static final String HANDLE = "device.session";
     private static final Pattern CAPABILITY = Pattern.compile("[a-z][a-z0-9._-]{0,31}");
@@ -35,8 +40,10 @@ final class DeviceRoutes {
     private final DeviceAccess access;
     private final AuthLimit bindings = new AuthLimit();
     private final AuthLimit upgrades = new AuthLimit();
+    private final DeviceWork work;
 
-    DeviceRoutes(DeviceAccess access) {
+    DeviceRoutes(DeviceAccess access, DeviceWork work) {
+        this.work = work;
         this.access = access;
     }
 
@@ -53,7 +60,13 @@ final class DeviceRoutes {
     }
 
     // 关闭可能早于 connect 返回。交接句柄时只锁本连接，外部回调在锁外执行。
-    private static final class Connection {
+    private final class Connection {
+        private static final int MAX_PENDING = 4;
+        private final ArrayDeque<Long> pending = new ArrayDeque<>();
+        private boolean acknowledged;
+        private int overflow;
+        private Runnable queued;
+        private boolean processing;
         private volatile Session session;
         private boolean closed;
 
@@ -65,11 +78,65 @@ final class DeviceRoutes {
             return true;
         }
 
+        // 已校验的心跳仅需保留入队时刻。每条连接同时只占一个工作队列位置。
+        synchronized void offer(WsContext ctx) {
+            if (closed) {
+                return;
+            }
+            if (pending.size() == MAX_PENDING) {
+                overflow++;
+                throw new RejectedExecutionException();
+            }
+            pending.addLast(System.nanoTime());
+            if (pending.size() == 1) {
+                dispatch(ctx);
+            }
+        }
+
+        private void dispatch(WsContext ctx) {
+            var executor = acknowledged ? work.regularBeats : work.firstBeats;
+            var handle = session;
+            long submitted = pending.getFirst();
+            queued = () -> processHeartbeat(ctx, this, handle, submitted);
+            executor.execute(queued);
+        }
+
+        synchronized boolean begin() {
+            queued = null;
+            processing = !closed;
+            return processing;
+        }
+
+        synchronized boolean finish() {
+            processing = false;
+            return closed;
+        }
+
+        synchronized void sent(WsContext ctx) {
+            if (!closed) {
+                acknowledged = true;
+                pending.removeFirst();
+                if (!pending.isEmpty()) {
+                    dispatch(ctx);
+                }
+            }
+        }
+
         synchronized Session detach() {
             closed = true;
+            if (queued != null) {
+                (acknowledged ? work.regularBeats : work.firstBeats).remove(queued);
+                queued = null;
+            }
+            if (session != null && !pending.isEmpty()) {
+                LOG.log(System.Logger.Level.WARNING, "Device {0} closed with {1} unacknowledged heartbeats",
+                        session.deviceId(), pending.size() + overflow);
+            }
+            pending.clear();
             var handle = session;
             session = null;
-            return handle;
+            // 首次心跳可能持有设备锁。由正在处理它的工作线程负责最终断开。
+            return processing ? null : handle;
         }
     }
 
@@ -83,8 +150,7 @@ final class DeviceRoutes {
             try {
                 access.disconnect(session);
             } catch (RuntimeException failure) {
-                System.getLogger(DeviceRoutes.class.getName()).log(System.Logger.Level.WARNING,
-                        "Device disconnect failed");
+                LOG.log(System.Logger.Level.WARNING, "Device disconnect failed");
             }
         }
     }
@@ -134,6 +200,24 @@ final class DeviceRoutes {
             }
             names.add(item.textValue());
         }
+        long submitted = System.nanoTime();
+        ctx.future(() -> {
+            try {
+                return CompletableFuture.runAsync(() -> {
+                    if (work.expired(submitted)) {
+                        ctx.status(503);
+                    } else {
+                        registerDevice(ctx, code, platform, names);
+                    }
+                }, work.bindings);
+            } catch (RejectedExecutionException full) {
+                ctx.status(503);
+                return CompletableFuture.completedFuture(null);
+            }
+        });
+    }
+
+    private void registerDevice(Context ctx, String code, String platform, List<String> names) {
         try {
             var registration = access.bind(code, platform, List.copyOf(names));
             if (registration.isEmpty()) {
@@ -206,15 +290,53 @@ final class DeviceRoutes {
                 reject(ctx);
                 return;
             }
-            var state = access.heartbeat(session).orElse(DeviceAccess.State.REVOKED);
+            connection.offer(ctx);
+        } catch (RejectedExecutionException full) {
+            busy(ctx);
+        } catch (IOException | RuntimeException failure) {
+            reject(ctx);
+        }
+    }
+
+    private void processHeartbeat(WsContext ctx, Connection connection, Session session, long submitted) {
+        if (work.expired(submitted)) {
+            busy(ctx);
+            return;
+        }
+        try {
+            if (!connection.begin()) {
+                return;
+            }
+            DeviceAccess.State state;
+            try {
+                state = access.heartbeat(session).orElse(DeviceAccess.State.REVOKED);
+            } finally {
+                if (connection.finish()) {
+                    disconnect(session);
+                }
+            }
+            if (connection.session != session) {
+                return;
+            }
             if (state == DeviceAccess.State.REVOKED) {
                 reject(ctx);
                 return;
             }
-            ctx.send(JSON.writeValueAsString(Map.of("type", "heartbeatAck", "state", state)));
+            String ack = JSON.writeValueAsString(Map.of("type", "heartbeatAck", "state", state));
+            ctx.session.sendText(ack, Callback.from(() -> {
+                try {
+                    connection.sent(ctx);
+                } catch (RejectedExecutionException full) {
+                    busy(ctx);
+                }
+            }, failure -> reject(ctx)));
         } catch (IOException | RuntimeException failure) {
             reject(ctx);
         }
+    }
+
+    private void busy(WsContext ctx) {
+        close(ctx, 1013, "Server busy");
     }
 
     private void reject(WsContext ctx) {

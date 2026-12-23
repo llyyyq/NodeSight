@@ -330,7 +330,90 @@ class DeviceServerTest {
         }
     }
 
+    @Test
+    void d01FullAndExpiredBindingQueueDoesNotConsumeCode() throws Exception {
+        var entered = new CompletableFuture<Void>();
+        var release = new CompletableFuture<Void>();
+        access.beforeBind = () -> {
+            entered.complete(null);
+            release.orTimeout(10, TimeUnit.SECONDS).join();
+        };
+        var first = submitBinding("invalid");
+        try {
+            entered.get(5, TimeUnit.SECONDS);
+            var queued = IntStream.range(0, 9).mapToObj(i -> submitBinding("test-code")).toList();
+            var rejected = CompletableFuture.anyOf(queued.toArray(CompletableFuture[]::new));
+            assertEquals(503, rejected.get(3, TimeUnit.SECONDS));
+            assertEquals(1, queued.stream().filter(CompletableFuture::isDone).count());
+            Thread.sleep(Duration.ofMillis(2100));
+            release.complete(null);
+            assertEquals(401, first.get(3, TimeUnit.SECONDS));
+            for (var response : queued) {
+                assertEquals(503, response.get(3, TimeUnit.SECONDS));
+            }
+            assertNull(access.platform);
+            assertEquals(201, bind(BODY).statusCode());
+        } finally {
+            release.complete(null);
+        }
+    }
+
+    private CompletableFuture<Integer> submitBinding(String code) {
+        var request = HttpRequest.newBuilder(URI.create("https://" + address + "/api/v1/devices/bind"))
+                .header("Content-Type", "application/json").header("Authorization", "Bearer " + code)
+                .POST(HttpRequest.BodyPublishers.ofString(BODY)).build();
+        return client.sendAsync(request, HttpResponse.BodyHandlers.discarding()).thenApply(HttpResponse::statusCode);
+    }
+
+    @Test
+    void d03TakeoverDropsQueuedHeartbeatAndCleansRunningHandleOnce() throws Exception {
+        var release = new CompletableFuture<Void>();
+        access.onHeartbeat = () -> release.orTimeout(10, TimeUnit.SECONDS).join();
+        var first = connected();
+        var original = access.current;
+        var closeFirst = access.close;
+        try {
+            first.send(heartbeat(original));
+            assertSame(original, access.beats.poll(5, TimeUnit.SECONDS));
+            first.send(heartbeat(original));
+            first.expectPongBeforeAck();
+            var replacement = connected();
+            closeFirst.run();
+            first.expectClosed();
+            release.complete(null);
+            assertSame(original, access.disconnected.poll(5, TimeUnit.SECONDS));
+            replacement.send(heartbeat(access.current));
+            assertEquals("ACTIVE", replacement.read().path("state").asText());
+            assertSame(access.current, access.beats.poll());
+            assertTrue(access.disconnected.isEmpty());
+            assertTrue(access.beats.isEmpty());
+        } finally {
+            release.complete(null);
+        }
+    }
+
+    @Test
+    void d03ServerCloseReclaimsBindingAndHeartbeatWorkers() throws Exception {
+        var workers = new LinkedBlockingQueue<Thread>();
+        access.beforeBind = () -> workers.add(Thread.currentThread());
+        access.onHeartbeat = access.beforeBind;
+        assertEquals(201, bind(BODY).statusCode());
+        var peer = connected();
+        for (int i = 0; i < 2; i++) {
+            peer.send(heartbeat(access.current));
+            assertEquals("ACTIVE", peer.read().path("state").asText());
+        }
+        server.close();
+        assertEquals(3, workers.stream().distinct().count());
+        for (var worker : workers) {
+            worker.join(Duration.ofSeconds(1));
+            assertFalse(worker.isAlive());
+        }
+    }
+
     private static final class FakeAccess implements DeviceAccess {
+        volatile Runnable beforeBind = () -> {};
+        volatile Runnable onHeartbeat = () -> {};
         volatile String platform;
         volatile List<String> capabilities;
         volatile State state = State.ACTIVE;
@@ -345,6 +428,7 @@ class DeviceServerTest {
 
         @Override
         public synchronized Optional<Registration> bind(String code, String platform, List<String> capabilities) {
+            beforeBind.run();
             if (fail) {
                 throw new IllegalStateException(code);
             }
@@ -380,6 +464,7 @@ class DeviceServerTest {
         @Override
         public Optional<State> heartbeat(Session session) {
             beats.add(session);
+            onHeartbeat.run();
             return session == current ? Optional.of(state) : Optional.empty();
         }
 

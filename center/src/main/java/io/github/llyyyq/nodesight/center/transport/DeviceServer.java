@@ -13,8 +13,10 @@ import java.util.Objects;
 
 public final class DeviceServer implements AutoCloseable {
     private final Javalin app;
+    private final DeviceWork work;
 
-    private DeviceServer(Javalin app) {
+    private DeviceServer(Javalin app, DeviceWork work) {
+        this.work = work;
         this.app = app;
     }
 
@@ -22,7 +24,8 @@ public final class DeviceServer implements AutoCloseable {
         if (port < 0 || port > 65535 || password == null || password.isEmpty()) {
             throw new IllegalArgumentException("Invalid TLS configuration");
         }
-        var routes = new DeviceRoutes(Objects.requireNonNull(access));
+        var work = new DeviceWork();
+        var routes = new DeviceRoutes(Objects.requireNonNull(access), work);
         var tls = new SslContextFactory.Server();
         tls.setKeyStoreType("PKCS12");
         tls.setKeyStorePath(keyStore.toAbsolutePath().toString());
@@ -46,7 +49,12 @@ public final class DeviceServer implements AutoCloseable {
             });
             routes.register(config.routes);
         });
-        return new DeviceServer(app.start());
+        try {
+            return new DeviceServer(app.start(), work);
+        } catch (RuntimeException failure) {
+            work.close();
+            throw failure;
+        }
     }
 
     public int port() {
@@ -55,6 +63,10 @@ public final class DeviceServer implements AutoCloseable {
 
     @Override
     public void close() {
-        app.stop();
+        try {
+            work.close();
+        } finally {
+            app.stop();
+        }
     }
 }

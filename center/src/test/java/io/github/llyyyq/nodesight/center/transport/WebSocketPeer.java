@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -15,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 final class WebSocketPeer implements WebSocket.Listener {
     private static final ObjectMapper JSON = new ObjectMapper();
     WebSocket socket;
+    private int closeCode;
     private final BlockingQueue<String> events = new LinkedBlockingQueue<>();
     private final StringBuilder text = new StringBuilder();
 
@@ -31,8 +33,21 @@ final class WebSocketPeer implements WebSocket.Listener {
 
     @Override
     public CompletableFuture<?> onClose(WebSocket ws, int statusCode, String reason) {
+        closeCode = statusCode;
         events.add("closed");
         return null;
+    }
+
+    @Override
+    public CompletableFuture<?> onPong(WebSocket ws, ByteBuffer data) {
+        events.add("pong");
+        ws.request(1);
+        return null;
+    }
+
+    void expectPongBeforeAck() throws Exception {
+        socket.sendPing(ByteBuffer.wrap(new byte[]{1})).get(1, TimeUnit.SECONDS);
+        assertEquals("pong", events.poll(1, TimeUnit.SECONDS));
     }
 
     void send(String message) {
@@ -43,6 +58,11 @@ final class WebSocketPeer implements WebSocket.Listener {
         String message = events.poll(5, TimeUnit.SECONDS);
         assertNotNull(message);
         return JSON.readTree(message);
+    }
+
+    void expectBusy() throws Exception {
+        assertEquals("closed", events.poll(1, TimeUnit.SECONDS));
+        assertEquals(1013, closeCode);
     }
 
     void expectClosed() throws Exception {

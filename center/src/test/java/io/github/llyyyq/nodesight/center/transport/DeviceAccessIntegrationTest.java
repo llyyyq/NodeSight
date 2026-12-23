@@ -18,6 +18,7 @@ import java.net.http.WebSocket;
 import java.net.http.WebSocketHandshakeException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Map;
@@ -143,20 +144,149 @@ class DeviceAccessIntegrationTest {
         }
     }
 
+    @Test
+    void d01BindingRunsOutsideJettyUnderWriteLock(@TempDir Path directory) throws Exception {
+        var database = directory.resolve("devices.db");
+        try (var registry = DeviceRegistry.open(database);
+             var client = certificate.client();
+             var server = start(registry);
+             var lock = DriverManager.getConnection("jdbc:sqlite:" + database);
+             var sql = lock.createStatement()) {
+            var network = new Network(client, server.port());
+            var request = network.bindRequest(registry.issue("new").code());
+            sql.execute("BEGIN IMMEDIATE");
+            var pending = client.sendAsync(request, HttpResponse.BodyHandlers.discarding());
+            try {
+                var writer = awaitStoreCall("bind");
+                assertFalse(Arrays.stream(writer).anyMatch(frame ->
+                        frame.getClassName().startsWith("org.eclipse.jetty.")), "SQLite bind on Jetty callback");
+                assertFalse(pending.isDone());
+            } finally {
+                sql.execute("ROLLBACK");
+            }
+            assertEquals(201, pending.get(5, TimeUnit.SECONDS).statusCode());
+            assertEquals(401, client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
+        }
+    }
+
+    @Test
+    void d03FirstHeartbeatDoesNotBlockFramesOrOtherDevices(@TempDir Path directory) throws Exception {
+        var database = directory.resolve("devices.db");
+        try (var registry = DeviceRegistry.open(database);
+             var client = certificate.client();
+             var server = start(registry);
+             var lock = DriverManager.getConnection("jdbc:sqlite:" + database);
+             var sql = lock.createStatement()) {
+            var network = new Network(client, server.port());
+            var active = network.connect(network.bind(registry.issue("active").code()));
+            var first = network.connect(network.bind(registry.issue("first").code()));
+            active.heartbeat("ACTIVE");
+            sql.execute("BEGIN IMMEDIATE");
+            try {
+                first.sendHeartbeat();
+                awaitStoreCall("saveHeartbeat");
+                first.sendHeartbeat();
+                first.peer().expectPongBeforeAck();
+                active.heartbeat("ACTIVE");
+                try (var rows = sql.executeQuery("SELECT count(*) FROM devices WHERE last_heartbeat IS NOT NULL")) {
+                    assertTrue(rows.next());
+                    assertEquals(1, rows.getInt(1));
+                }
+            } finally {
+                sql.execute("ROLLBACK");
+            }
+            first.expectAck("ACTIVE");
+            first.expectAck("ACTIVE");
+            try (var rows = sql.executeQuery("SELECT count(*) FROM devices WHERE last_heartbeat IS NOT NULL")) {
+                assertTrue(rows.next());
+                assertEquals(2, rows.getInt(1));
+            }
+        }
+    }
+
+    @Test
+    void d03FloodClosesOnlyTheBusyConnection(@TempDir Path directory) throws Exception {
+        var database = directory.resolve("devices.db");
+        try (var registry = DeviceRegistry.open(database);
+             var client = certificate.client();
+             var server = start(registry);
+             var lock = DriverManager.getConnection("jdbc:sqlite:" + database);
+             var sql = lock.createStatement()) {
+            var network = new Network(client, server.port());
+            var device = network.bind(registry.issue("busy").code());
+            var busy = network.connect(device);
+            sql.execute("BEGIN IMMEDIATE");
+            try {
+                busy.sendHeartbeat();
+                awaitStoreCall("saveHeartbeat");
+                for (int i = 0; i < 4; i++) {
+                    busy.sendHeartbeat();
+                }
+                busy.peer().expectBusy();
+            } finally {
+                sql.execute("ROLLBACK");
+            }
+            network.connect(device).heartbeat("ACTIVE");
+        }
+    }
+
+    @Test
+    void d03FailedFirstWriteCannotAcknowledgeOrAdvanceHeartbeat(@TempDir Path directory) throws Exception {
+        var database = directory.resolve("devices.db");
+        try (var registry = DeviceRegistry.open(database);
+             var client = certificate.client();
+             var server = start(registry);
+             var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+             var sql = db.createStatement()) {
+            var network = new Network(client, server.port());
+            var device = network.bind(registry.issue("first").code());
+            var connection = network.connect(device);
+            sql.execute("""
+                    CREATE TRIGGER reject_heartbeat BEFORE UPDATE OF last_heartbeat ON devices
+                    BEGIN SELECT RAISE(ABORT, 'write failed'); END
+                    """);
+            try {
+                connection.sendHeartbeat();
+                connection.peer().expectClosed();
+                assertEquals(HeartbeatStatus.WAITING_FOR_HEARTBEAT, registry.devices().getFirst().heartbeatStatus());
+            } finally {
+                sql.execute("DROP TRIGGER reject_heartbeat");
+            }
+            network.connect(device).heartbeat("ACTIVE");
+        }
+    }
+
+    private static StackTraceElement[] awaitStoreCall(String method) throws InterruptedException {
+        long start = System.nanoTime();
+        do {
+            for (var stack : Thread.getAllStackTraces().values()) {
+                if (Arrays.stream(stack).anyMatch(frame -> frame.getClassName().endsWith(".DeviceStore")
+                        && frame.getMethodName().equals(method))) {
+                    return stack;
+                }
+            }
+            Thread.sleep(5);
+        } while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3));
+        throw new AssertionError("Did not observe SQLite write: " + method);
+    }
+
     private static DeviceServer start(DeviceRegistry registry) {
         return DeviceServer.start(registry, certificate.keyStore(), certificate.password(), 0);
     }
 
     private record Network(HttpClient client, int port) {
-        Registration bind(String code) throws Exception {
-            var request = HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/api/v1/devices/bind"))
+        HttpRequest bindRequest(String code) {
+            return HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/api/v1/devices/bind"))
                     .timeout(Duration.ofSeconds(5))
                     .header("Authorization", "Bearer " + code)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString("""
                             {"platform":"linux","capabilities":["cpu"]}
                             """)).build();
-            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        }
+
+        Registration bind(String code) throws Exception {
+            var response = client.send(bindRequest(code), HttpResponse.BodyHandlers.ofString());
             assertEquals(201, response.statusCode());
             return JSON.readValue(response.body(), Registration.class);
         }
@@ -189,8 +319,16 @@ class DeviceAccessIntegrationTest {
 
     private record Connection(WebSocketPeer peer, String deviceId, UUID sessionId) {
         void heartbeat(String expected) throws Exception {
+            sendHeartbeat();
+            expectAck(expected);
+        }
+
+        void sendHeartbeat() throws Exception {
             peer.send(JSON.writeValueAsString(Map.of("type", "heartbeat", "deviceId", deviceId,
                     "sessionId", sessionId)));
+        }
+
+        void expectAck(String expected) throws Exception {
             var response = peer.read();
             assertEquals("heartbeatAck", response.path("type").asText());
             assertEquals(expected, response.path("state").asText());
