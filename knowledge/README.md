@@ -4,9 +4,10 @@
 
 ## 当前实现状态
 
+- **Java 工程**　[父 POM](../pom.xml) 聚合 [center](../center/pom.xml)。[命令行入口](../center/src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java) 只支持用法与版本自检。运行方法见[中心构建说明](../center/README.md#构建与运行)。
 - **已实现**　[文档检查工具](../tools/check-docs.mjs)。它检查路径、标题、索引、验收编号和共享记忆。修改检查逻辑后用 `node --test tools/check-docs.test.mjs` 运行[交接回归测试](../tools/check-docs.test.mjs)。
 - **设计与样例**　[产品需求](../docs/requirements.md)、[架构](../docs/architecture.md)、[技术选型](../docs/technology-selection.md)、[契约](../contracts/README.md)和 [CPU 样例](../contracts/examples/metric-v1.json)。[体积与容量实测](../docs/technology-selection.md#体积与容量实测)仅覆盖裁剪运行时与模拟数据，整机[性能预算](../docs/technology-selection.md#性能预算)待验证。
-- **规划**　下表的业务包和构建单元尚无源码、构建入口或自动化业务测试。名称按[仓库布局](../docs/architecture.md#仓库布局)解释。用当前检出的文件核对，发现差异以实际文件为准并指出索引过期。
+- **规划**　下表的业务包、两端 Agent 和页面尚无源码及业务测试。名称按[仓库布局](../docs/architecture.md#仓库布局)解释。用当前检出的文件核对，发现差异以实际文件为准并指出索引过期。
 
 ## 选取上下文
 
@@ -34,6 +35,7 @@ git grep -n -F E02 -- knowledge/README.md docs/requirements.md
 
 ## 验证入口
 
+- **Java 工程**　用 JDK 21 从根目录运行 `.\mvnw.cmd clean verify`（Windows 上的 PowerShell 7）或 `./mvnw clean verify`（Linux、macOS）。[入口测试](../center/src/test/java/io/github/llyyyq/nodesight/center/NodeSightCenterTest.java)覆盖命令行输出和返回值。JAR 版本和进程退出码单独按[构建说明](../center/README.md#构建与运行)核对。
 - **业务逻辑**　查表中编号，按[测试约定](../docs/coding-standards.md#测试与审查)选择边界输入。编号是验收场景。只有找到并执行模块测试后，才能报告相应测试结果。
 - **文档与索引**　检查工具源码在 [tools/check-docs.mjs](../tools/check-docs.mjs)。仓库根目录执行 `node tools/check-docs.mjs`。检查某条导航为何报错时，先看 Git 收录的路径大小写、目标标题和用例所属小节。
 - **维护**　首次实现时，将该行的规划名改为相对源码链接，附测试入口和模块验证命令，更新上方状态。迁移或删除时同步修正。保持模块粒度，函数细节由 AI 现场检索。更新规则见[文档规范](../CONTRIBUTING.md#文档怎么写)。

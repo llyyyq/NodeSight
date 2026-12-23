@@ -20,7 +20,7 @@
 | 页面 | [Vue 3](https://vuejs.org/guide/quick-start.html)、严格 TypeScript、[Vite](https://vite.dev/guide/)，中心曲线按需加载 [uPlot](https://github.com/leeoniya/uPlot) | Node.js 24 仅用于构建与检查。中心页和本机页分别构建、随各自程序分发，复用系统浏览器。本机页无需公网资源。曲线渲染要自行处理缩放、缺口与键盘访问。 |
 | 验证 | [JUnit 6 Jupiter](https://docs.junit.org/current/overview.html)、可控时钟、临时 SQLite 文件、真实 Windows 与 Linux 联调 | 先验证状态和时间边界，再接入网络。两端对同一组契约样例做正反例测试。涉及权限、打包、托盘和采样开销的结论必须有目标平台证据。 |
 
-**版本与构建。** 本机默认 Java 17，已用本机另一套 JDK 21.0.9 运行 `mvn --version`，确认 Maven 3.9.11 识别 Java 21。首次建工程用 Wrapper 固定 Maven 发行版与校验值，父 POM 固定插件和依赖版本，编译设 `release=21`。前端提交锁文件并用 `npm ci`。发布采用有维护的 Temurin 21 补丁版，构建记录写明具体版本。本机测量用的 JDK 不随产品发布。
+**版本与构建。** [Wrapper](../.mvn/wrapper/maven-wrapper.properties) 固定 Maven 3.9.11 和发行包的 SHA-256。[父 POM](../pom.xml) 固定构建插件和 JUnit 6 的版本，编译设 `release=21`。[中心工程](../center/README.md#构建与运行)已在 Windows、JDK 21.0.9 和空缓存下通过 `.\mvnw.cmd clean verify`。使用 JDK 17 时，构建会在校验阶段提示切换 JDK。前端开发时提交锁文件并用 `npm ci`。发布采用有维护的 Temurin 21 补丁版，构建记录写明具体版本。本机测量用的 JDK 不随产品发布。
 
 ## 端到端路径
 
@@ -144,7 +144,7 @@ PRAGMA page_count;
 
 | 阶段 | 最小交付及复评依据 |
 |---|---|
-| M1a 首个试点 | 先建父 POM、Wrapper 和 `center.device` 的纯 Java 测试入口。按[四项试点](../MEMORY.md#未完成事项)先测失败再实现，保留可复现命令。此时无需启动 Web 容器或数据库。 |
+| M1a 首个试点 | 在已有的 `center` 模块中，用可控时钟为 `center.device` 编写纯 Java 测试。按[四项试点](../MEMORY.md#未完成事项)先测失败再实现，保留可复现命令。此时无需启动 Web 容器或数据库。 |
 | M1a 联调 | 先用样例跑通绑定、一个指标、中心显示和断开重连。双端联调前补齐字段、单位、缺失原因与契约测试。完成 D01–D06，记录第一份整机基线。 |
 | M1b 与 M1c | 验证告警窗口、离线排障、页面隔离及脱敏。再验证联合任务授权、超时、部分结果和重启，最后按[首版验收](requirements.md#93-m1c--联合诊断)回归。 |
 | 实测超预算 | 先定位分配、线程、查询计划和慢消费者。中心鉴权与运维负担过高时，同负载对照 Spring Boot。SQLite 写队列持续积压且短事务与索引优化无效时，对照 PostgreSQL。采集端按[平台采集](#平台采集)逐层替换，每次只变一个因素并重跑原场景。 |

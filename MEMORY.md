@@ -2,11 +2,11 @@
 
 ## 当前进度
 
-M1 的[技术选型](docs/technology-selection.md)已确定。首个试点为 Java 中心 `center.device` 的心跳与会话隔离，[业务代码尚未开工](knowledge/README.md#当前实现状态)。开始开发时先建立最小测试入口，用可控时钟复现下列场景。
+[Java 中心工程](center/README.md)已初始化。Windows 上用 JDK 21 执行 `.\mvnw.cmd clean verify` 通过，JAR 的 `--version` 输出 `NodeSight Center 0.1.0-SNAPSHOT`。当前只验证构建与命令行。下一步是 `center.device` 心跳与会话隔离试点，先用可控时钟写失败测试。
 
 ## 未完成事项
 
-本轮只覆盖 [D02、D03](docs/requirements.md#91-m1a--设备和数据) 的会话部分。各场景独立运行。中心正常，同一设备的新会话 B 已通过认证并取代 A，中心在第 0 秒收到 B 最后一次有效心跳。依据见[设备状态](docs/requirements.md#32-打开总览能区分谁失去了联系)和[会话契约](contracts/README.md#身份与会话)。
+待开发的 M1a 试点只覆盖 [D02、D03](docs/requirements.md#91-m1a--设备和数据) 的会话部分。各场景独立运行。中心正常，同一设备的新会话 B 已通过认证并取代 A，中心在第 0 秒收到 B 最后一次有效心跳。依据见[设备状态](docs/requirements.md#32-打开总览能区分谁失去了联系)和[会话契约](contracts/README.md#身份与会话)。
 
 - [ ] **旧连接断开**　第 10 秒才收到 A 的断开回调，当前会话仍为 B，设备不因 A 断开而掉线。
 - [ ] **旧心跳迟到**　第 20 秒收到 A 的心跳，B 的最后心跳时间不变，第 30 秒仍显示“上报超时”。

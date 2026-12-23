@@ -2,9 +2,11 @@
 
 NodeSight 是面向个人开发者的分布式系统监控与应用网络诊断平台。用一台 Windows 开发机和一台 Linux 服务器，就能把应用连接、代理记录、服务监听和资源变化放在一起核对。
 
-**[阅读产品需求文档 v0.5](docs/requirements.md)**　方案 C，当前处于需求评审阶段，尚未实现。
+**当前进度**　Java 管理中心已能构建、测试并打印版本。设备接入、监控和诊断仍在规划中。首版范围见[产品需求 v0.5](docs/requirements.md)。
 
 ## 从这里开始
+
+准备 JDK 21，在仓库根目录构建。Windows 上用 PowerShell 7 执行 `.\mvnw.cmd clean verify`，Linux 和 macOS 执行 `./mvnw clean verify`。首次运行需要联网。详见[环境配置、版本自检和测试](center/README.md)。
 
 使用 AI 学习或修改本项目时，请让助手先读取仓库根目录的 [AGENTS.md](AGENTS.md)，再按任务选取上下文。
 

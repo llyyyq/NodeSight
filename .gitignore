@@ -1,0 +1,15 @@
+# Maven 和 Java
+target/
+*.class
+*.hprof
+hs_err_pid*.log
+
+# 本机开发环境
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.vscode/
+.DS_Store
+Thumbs.db

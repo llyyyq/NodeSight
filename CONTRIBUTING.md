@@ -50,7 +50,7 @@
 
 ## 提交前检查
 
-在仓库根目录暂存准备提交的文件，再运行以下命令。导航检查使用 Node.js 18 或更高版本和 Git，无需安装 npm 包。
+Java 改动先按[中心构建说明](center/README.md#构建与运行)运行 Wrapper 的 `clean verify`。在仓库根目录暂存准备提交的文件，再运行以下命令。导航检查使用 Node.js 18 或更高版本和 Git，无需安装 npm 包。
 
 ```sh
 node tools/check-docs.mjs

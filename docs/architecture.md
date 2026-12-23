@@ -27,11 +27,12 @@ flowchart TB
 
 ## 仓库布局
 
-下列目录按首次交付创建。首版中心和两端 Agent 采用 Java，系统原生接口隔离在平台适配器内。具体依赖和打包取舍见[技术选型](technology-selection.md#组件选择)。`center` 下的名称是 Java 业务包，`agent` 和 `web` 下的名称是构建或发布边界。共用一个仓库，发布时按运行单元组装。
+当前[父工程](../pom.xml)只聚合 [center](../center/README.md)，已有命令行入口。下列业务包、Agent 和页面按首次交付创建。中心和两端 Agent 采用 Java，系统原生接口隔离在平台适配器内。具体依赖和打包取舍见[技术选型](technology-selection.md#组件选择)。`center` 下的名称是 Java 业务包，`agent` 和 `web` 下的名称是构建或发布边界。
 
 ```text
 center/          Java 后端，一个部署单元
   src/main/java/io/github/llyyyq/nodesight/center/
+    NodeSightCenter.java  命令行入口
     device/      设备登记、授权、会话与心跳
     telemetry/   指标接收、去重、历史与实时查询
     alert/       告警计算和生命周期
