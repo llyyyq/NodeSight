@@ -1,0 +1,165 @@
+package io.github.llyyyq.nodesight.center.device;
+
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static io.github.llyyyq.nodesight.center.device.DeviceAccess.State.*;
+import static io.github.llyyyq.nodesight.center.device.HeartbeatStatus.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class DeviceRecoveryTest {
+    @TempDir
+    Path directory;
+
+    private final AtomicLong nanos = new AtomicLong(123);
+    private final Instant start = Instant.parse("2026-01-02T00:00:00Z");
+    private volatile CountDownLatch received;
+    private final Clock clock = new Clock() {
+        public ZoneId getZone() { return ZoneOffset.UTC; }
+        public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+        public Instant instant() {
+            if (received != null) {
+                received.countDown();
+            }
+            return start.plusNanos(nanos.get());
+        }
+    };
+
+    private Path database() {
+        return directory.resolve("devices.db");
+    }
+
+    private DeviceRegistry open() {
+        return DeviceRegistry.open(database(), clock, nanos::get);
+    }
+
+    private DeviceAccess.Registration bind(DeviceRegistry registry) {
+        return registry.bind(registry.issue("one").code(), "linux", List.of()).orElseThrow();
+    }
+
+    private DeviceSessions.Session connect(DeviceRegistry registry, DeviceAccess.Registration device) {
+        return registry.connect(device.deviceId(), device.credential(), () -> {}).orElseThrow();
+    }
+
+    @Test
+    void d02RestartUsesFreshMonotonicWindowAndNeverRevivesOldSession() {
+        DeviceAccess.Registration device;
+        DeviceSessions.Session old;
+        Instant last;
+        try (var registry = open()) {
+            device = bind(registry);
+            old = connect(registry, device);
+            assertTrue(registry.heartbeat(old).isPresent());
+            nanos.addAndGet(500);
+            assertTrue(registry.heartbeat(old).isPresent());
+            last = clock.instant();
+            registry.disconnect(old);
+            connect(registry, bind(registry));
+        }
+        nanos.addAndGet(TimeUnit.DAYS.toNanos(1));
+        try (var registry = open()) {
+            var devices = registry.devices();
+            assertEquals(last, devices.getFirst().lastHeartbeatAt());
+            assertEquals(RECOVERING, devices.getFirst().heartbeatStatus());
+            var fresh = connect(registry, device);
+            assertTrue(registry.heartbeat(old).isEmpty());
+            registry.disconnect(old);
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(30) - 1);
+            assertEquals(RECOVERING, registry.devices().getFirst().heartbeatStatus());
+            nanos.incrementAndGet();
+            assertEquals(REPORT_TIMEOUT, registry.devices().getFirst().heartbeatStatus());
+            assertEquals(WAITING_FOR_HEARTBEAT, registry.devices().getLast().heartbeatStatus());
+            assertEquals(ACTIVE, registry.heartbeat(fresh).orElseThrow());
+            assertEquals(ONLINE, registry.devices().getFirst().heartbeatStatus());
+        }
+    }
+
+    @Test
+    void d04PausedHeartbeatConfirmsRecoveryAndRevokeErasesEvidence() {
+        DeviceAccess.Registration device;
+        try (var registry = open()) {
+            device = bind(registry);
+            assertTrue(registry.pause(device.deviceId()));
+            assertEquals(PAUSED, registry.heartbeat(connect(registry, device)).orElseThrow());
+        }
+        try (var registry = open()) {
+            var current = connect(registry, device);
+            assertEquals(PAUSED, registry.heartbeat(current).orElseThrow());
+            assertTrue(registry.resume(device.deviceId()));
+            assertEquals(ONLINE, registry.devices().getFirst().heartbeatStatus());
+            var replacement = connect(registry, device);
+            assertTrue(registry.heartbeat(current).isEmpty());
+            assertEquals(WAITING_FOR_HEARTBEAT, registry.devices().getFirst().heartbeatStatus());
+            assertTrue(registry.heartbeat(replacement).isPresent());
+            assertTrue(registry.revoke(device.deviceId()));
+            assertTrue(registry.heartbeat(replacement).isEmpty());
+        }
+        try (var registry = open()) {
+            var row = registry.devices().getFirst();
+            assertEquals(REVOKED, row.state());
+            assertNull(row.lastHeartbeatAt());
+        }
+    }
+
+    @Test
+    void d02FirstEvidenceIsDurableAndOrdinaryBeatsDoNotWaitForSqliteWriter() throws Exception {
+        try (var registry = open(); var db = DriverManager.getConnection("jdbc:sqlite:" + database());
+             var sql = db.createStatement(); var pool = Executors.newFixedThreadPool(2)) {
+            var one = connect(registry, bind(registry));
+            var two = connect(registry, bind(registry));
+            assertTrue(registry.heartbeat(one).isPresent());
+            try (var observer = open()) {
+                assertEquals(RECOVERING, observer.devices().getFirst().heartbeatStatus());
+            }
+            nanos.incrementAndGet();
+            sql.execute("BEGIN IMMEDIATE");
+            try {
+                received = new CountDownLatch(1);
+                var blocked = pool.submit(() -> assertThrows(IllegalStateException.class, () -> registry.heartbeat(two)));
+                assertTrue(received.await(3, TimeUnit.SECONDS));
+                var fast = pool.submit(() -> registry.heartbeat(one));
+                assertEquals(ACTIVE, fast.get(1, TimeUnit.SECONDS).orElseThrow());
+                blocked.get(5, TimeUnit.SECONDS);
+                assertNull(registry.devices().getLast().lastHeartbeatAt());
+            } finally {
+                sql.execute("ROLLBACK");
+            }
+            assertTrue(registry.heartbeat(two).isPresent());
+        }
+    }
+
+    @Test
+    void d02LegacyDatabasePreservesCredentialsWithoutInventingHeartbeat() throws Exception {
+        DeviceAccess.Registration device;
+        try (var registry = open()) {
+            device = bind(registry);
+        }
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + database());
+             var sql = db.createStatement()) {
+            sql.execute("ALTER TABLE devices DROP COLUMN last_heartbeat");
+        }
+        try (var registry = open()) {
+            var session = connect(registry, device);
+            assertEquals(WAITING_FOR_HEARTBEAT, registry.devices().getFirst().heartbeatStatus());
+            assertTrue(registry.heartbeat(session).isPresent());
+        }
+        try (var registry = DeviceRegistry.open(database(), Clock.fixed(start.minusSeconds(100), ZoneOffset.UTC),
+                nanos::get)) {
+            assertEquals(RECOVERING, registry.devices().getFirst().heartbeatStatus());
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(30));
+            assertEquals(REPORT_TIMEOUT, registry.devices().getFirst().heartbeatStatus());
+        }
+    }
+}

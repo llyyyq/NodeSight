@@ -8,13 +8,13 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
 public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
@@ -28,15 +28,23 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     public record Device(String deviceId, String alias, String platform, List<String> capabilities,
                          Instant firstSeenAt, State state, Instant lastHeartbeatAt, HeartbeatStatus heartbeatStatus) {}
 
-    private record Connection(State state, Runnable close) {}
+    private static final class Connection {
+        private State state;
+        private final Runnable close;
+
+        private Connection(State state, Runnable close) {
+            this.state = state;
+            this.close = close;
+        }
+    }
 
     private static final Pattern CAPABILITY = Pattern.compile("[a-z][a-z0-9._-]{0,31}");
     private static final SecureRandom RANDOM = new SecureRandom();
     private final DeviceStore store;
     private final Clock clock;
     private final DeviceSessions sessions;
-    // 管理操作先锁注册表，再锁连接表。心跳与断开只访问连接表，不等待绑定事务。
-    private final Map<String, Connection> connections = new HashMap<>();
+    // 管理操作由注册表串行化。心跳只锁当前连接，首次落库不会阻塞其他设备的普通心跳。
+    private final ConcurrentHashMap<String, Connection> connections = new ConcurrentHashMap<>();
     private boolean closed;
 
     public static DeviceRegistry open(Path database) {
@@ -44,13 +52,23 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     }
 
     public static DeviceRegistry open(Path database, Clock clock) {
-        return new DeviceRegistry(database, clock);
+        return open(database, clock, System::nanoTime);
     }
 
-    private DeviceRegistry(Path database, Clock clock) {
+    static DeviceRegistry open(Path database, Clock clock, LongSupplier nanoTime) {
+        return new DeviceRegistry(database, clock, nanoTime);
+    }
+
+    private DeviceRegistry(Path database, Clock clock, LongSupplier nanoTime) {
         this.clock = Objects.requireNonNull(clock);
-        sessions = new DeviceSessions(System::nanoTime, clock);
         store = new DeviceStore(database);
+        try {
+            sessions = new DeviceSessions(nanoTime, clock, store::saveHeartbeat);
+            store.restore(sessions);
+        } catch (RuntimeException failure) {
+            store.close();
+            throw failure;
+        }
     }
 
     public synchronized Invitation issue(String alias) {
@@ -100,11 +118,14 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     }
 
     private boolean changeState(String id, State state) {
-        synchronized (connections) {
+        var connection = connections.get(id);
+        synchronized (connection == null ? this : connection) {
             if (!store.changeState(id, state)) {
                 return false;
             }
-            connections.computeIfPresent(id, (key, current) -> new Connection(state, current.close()));
+            if (connection != null) {
+                connection.state = state;
+            }
             return true;
         }
     }
@@ -112,12 +133,13 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     public boolean revoke(String deviceId) {
         Connection previous;
         synchronized (this) {
-            synchronized (connections) {
+            previous = connections.get(deviceId);
+            synchronized (previous == null ? this : previous) {
                 if (!store.changeState(deviceId, State.REVOKED)) {
                     return false;
                 }
                 sessions.forget(deviceId);
-                previous = connections.remove(deviceId);
+                connections.remove(deviceId);
             }
         }
         closeConnection(previous);
@@ -146,14 +168,12 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
             if (state.isEmpty()) {
                 return Optional.empty();
             }
-            synchronized (connections) {
-                session = sessions.connect(deviceId);
-                previous = connections.put(deviceId, new Connection(state.get(), closeConnection));
-            }
+            session = sessions.connect(deviceId);
+            previous = connections.put(deviceId, new Connection(state.get(), closeConnection));
         }
         closeConnection(previous);
         // 关闭旧连接期间可能再次发生换代、断开或撤销。
-        synchronized (connections) {
+        synchronized (this) {
             if (!connections.containsKey(deviceId)
                     || !session.sessionId().equals(sessions.snapshot(deviceId).activeSessionId())) {
                 return Optional.empty();
@@ -164,28 +184,29 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
 
     @Override
     public Optional<State> heartbeat(DeviceSessions.Session session) {
-        synchronized (connections) {
-            var current = connections.get(session.deviceId());
-            if (current == null || !sessions.heartbeat(session)) {
+        var current = connections.get(session.deviceId());
+        if (current == null) {
+            return Optional.empty();
+        }
+        synchronized (current) {
+            if (current != connections.get(session.deviceId()) || !sessions.heartbeat(session)) {
                 return Optional.empty();
             }
-            return Optional.of(current.state());
+            return Optional.of(current.state);
         }
     }
 
     @Override
-    public void disconnect(DeviceSessions.Session session) {
-        synchronized (connections) {
-            if (sessions.disconnect(session)) {
-                connections.remove(session.deviceId());
-            }
+    public synchronized void disconnect(DeviceSessions.Session session) {
+        if (sessions.disconnect(session)) {
+            connections.remove(session.deviceId());
         }
     }
 
     private static void closeConnection(Connection previous) {
         if (previous != null) {
             try {
-                previous.close().run();
+                previous.close.run();
             } catch (RuntimeException failure) {
                 // 授权已失效，回调失败不能回滚换代，也不能记录可能携带凭据的异常。
                 System.getLogger(DeviceRegistry.class.getName()).log(System.Logger.Level.WARNING,
@@ -203,11 +224,15 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                     return;
                 }
                 closed = true;
-                synchronized (connections) {
-                    active = List.copyOf(connections.values());
-                    connections.clear();
+                active = List.copyOf(connections.values());
+                connections.forEach((id, connection) -> {
+                    synchronized (connection) {
+                        connections.remove(id);
+                    }
+                });
+                try (store) {
+                    store.flush(sessions);
                 }
-                store.close();
             }
         } finally {
             active.forEach(DeviceRegistry::closeConnection);

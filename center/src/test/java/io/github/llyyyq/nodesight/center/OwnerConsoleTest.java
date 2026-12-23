@@ -133,4 +133,25 @@ class OwnerConsoleTest {
             assertFalse(bytes.toString(UTF_8).contains("sensitive"));
         }
     }
+
+    @Test
+    void d04ListShowsRecoveryOnlyForActiveDevices() {
+        try (var registry = open()) {
+            var device = registry.bind(registry.issue("one").code(), "linux", List.of()).orElseThrow();
+            var session = registry.connect(device.deviceId(), device.credential(), () -> {}).orElseThrow();
+            assertTrue(registry.heartbeat(session).isPresent());
+            assertTrue(registry.pause(device.deviceId()));
+        }
+        try (var registry = open()) {
+            var id = registry.devices().getFirst().deviceId();
+            var paused = commands(registry, "list");
+            assertTrue(paused.contains("state=PAUSED"));
+            assertTrue(paused.contains("heartbeatStatus=-"));
+            assertTrue(commands(registry, "resume " + id + "\nlist").contains("heartbeatStatus=RECOVERING"));
+            var revoked = commands(registry, "revoke " + id + "\nlist");
+            assertTrue(revoked.contains("state=REVOKED"));
+            assertTrue(revoked.contains("heartbeatStatus=-"));
+            assertTrue(revoked.contains("lastHeartbeatAt=-"));
+        }
+    }
 }

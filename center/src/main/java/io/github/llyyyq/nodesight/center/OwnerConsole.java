@@ -9,6 +9,7 @@ import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
+import io.github.llyyyq.nodesight.center.device.DeviceAccess;
 import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
 
 /** 仅供启动中心的本机进程使用。输入输出流由启动方持有。 */
@@ -71,7 +72,8 @@ final class OwnerConsole {
                                 + " lastHeartbeatAt=%s heartbeatStatus=%s alias=%s%n",
                         device.deviceId(), device.state(), device.platform(), String.join(",", device.capabilities()),
                         device.firstSeenAt(), device.lastHeartbeatAt() == null ? "-" : device.lastHeartbeatAt(),
-                        device.heartbeatStatus(), validAlias(device.alias()) ? device.alias() : "<hidden>");
+                        device.state() == DeviceAccess.State.ACTIVE ? device.heartbeatStatus() : "-",
+                        validAlias(device.alias()) ? device.alias() : "<hidden>");
             }
             return;
         }

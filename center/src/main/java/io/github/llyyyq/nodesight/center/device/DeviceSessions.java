@@ -1,10 +1,12 @@
 package io.github.llyyyq.nodesight.center.device;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 
 public final class DeviceSessions {
@@ -18,22 +20,49 @@ public final class DeviceSessions {
     /** 当前无连接或从未收到有效心跳时，对应字段为 null。 */
     public record Snapshot(UUID activeSessionId, Instant lastHeartbeatAt, HeartbeatStatus status) {}
 
+    private static final long RECOVERY_NANOS = Duration.ofSeconds(30).toNanos();
+
     private static final class State {
         private UUID activeSessionId;
+        private Instant persistedAt;
         private Heartbeat lastHeartbeat;
     }
 
     private final ConcurrentHashMap<String, State> devices = new ConcurrentHashMap<>();
     private final LongSupplier nanoTime;
     private final Clock clock;
+    private final long startedNanos;
+    private final BiConsumer<String, Instant> persistFirst;
 
     public DeviceSessions() {
         this(System::nanoTime, Clock.systemUTC());
     }
 
     public DeviceSessions(LongSupplier nanoTime, Clock clock) {
+        this(nanoTime, clock, (id, at) -> {});
+    }
+
+    DeviceSessions(LongSupplier nanoTime, Clock clock, BiConsumer<String, Instant> persistFirst) {
         this.nanoTime = Objects.requireNonNull(nanoTime);
+        this.startedNanos = nanoTime.getAsLong();
+        this.persistFirst = persistFirst;
         this.clock = Objects.requireNonNull(clock);
+    }
+
+    // 启动时只导入展示时间，不能从持久化数据构造有效会话。
+    void restore(String id, Instant persistedAt) {
+        var state = new State();
+        state.persistedAt = persistedAt;
+        devices.put(id, state);
+    }
+
+    // 注册表关闭且不再接收心跳后调用，包含已断开的设备。
+    void flush(BiConsumer<String, Instant> save) {
+        devices.forEach((id, state) -> {
+            if (state.lastHeartbeat != null && !state.lastHeartbeat.receivedAt().equals(state.persistedAt)) {
+                save.accept(id, state.lastHeartbeat.receivedAt());
+            }
+        });
     }
 
     /** 仅由中心在设备认证成功后调用，返回的句柄绑定到本次连接。 */
@@ -55,7 +84,12 @@ public final class DeviceSessions {
             if (!session.sessionId().equals(state.activeSessionId)) {
                 return false;
             }
-            state.lastHeartbeat = new Heartbeat(session.sessionId(), clock.instant(), nanoTime.getAsLong());
+            var beat = new Heartbeat(session.sessionId(), clock.instant(), nanoTime.getAsLong());
+            if (state.persistedAt == null) {
+                persistFirst.accept(session.deviceId(), beat.receivedAt());
+                state.persistedAt = beat.receivedAt();
+            }
+            state.lastHeartbeat = beat;
             return true;
         }
     }
@@ -88,6 +122,11 @@ public final class DeviceSessions {
         // 在同一设备锁内取时，避免用换代后的时间判断旧会话。
         synchronized (state) {
             var last = state.lastHeartbeat;
+            if (last == null && state.persistedAt != null) {
+                var status = nanoTime.getAsLong() - startedNanos < RECOVERY_NANOS
+                        ? HeartbeatStatus.RECOVERING : HeartbeatStatus.REPORT_TIMEOUT;
+                return new Snapshot(state.activeSessionId, state.persistedAt, status);
+            }
             if (last == null) {
                 return new Snapshot(state.activeSessionId, null, HeartbeatStatus.WAITING_FOR_HEARTBEAT);
             }

@@ -12,21 +12,24 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Properties;
 
 import io.github.llyyyq.nodesight.center.device.DeviceAccess.State;
 
-/** 连接由单中心的 DeviceRegistry 串行使用。 */
+/** 读连接由注册表串行使用。首心跳和管理操作共用写连接，写事务全程互斥。 */
 final class DeviceStore implements AutoCloseable {
     private final Connection writer;
     private final Connection reader;
 
     DeviceStore(Path database) {
         String url = "jdbc:sqlite:" + database.toAbsolutePath();
+        var options = new Properties();
+        options.setProperty("busy_timeout", "1500");
         try {
-            writer = DriverManager.getConnection(url);
+            writer = DriverManager.getConnection(url, options);
             try {
                 initialize();
-                reader = DriverManager.getConnection(url);
+                reader = DriverManager.getConnection(url, options);
             } catch (SQLException | RuntimeException failure) {
                 try {
                     writer.close();
@@ -69,8 +72,47 @@ final class DeviceStore implements AutoCloseable {
                     CREATE TABLE IF NOT EXISTS devices (
                         id TEXT PRIMARY KEY, alias TEXT NOT NULL, platform TEXT NOT NULL,
                         capabilities TEXT NOT NULL, first_seen TEXT NOT NULL, credential_hash BLOB,
+                        last_heartbeat TEXT,
                         state TEXT NOT NULL CHECK(state IN ('ACTIVE','PAUSED','REVOKED')))
                     """);
+            boolean legacy;
+            try (var columns = sql.executeQuery("SELECT 1 FROM pragma_table_info('devices') WHERE name='last_heartbeat'")) {
+                legacy = !columns.next();
+            }
+            if (legacy) {
+                sql.execute("ALTER TABLE devices ADD COLUMN last_heartbeat TEXT");
+            }
+        }
+    }
+
+    void restore(DeviceSessions sessions) {
+        try (var sql = reader.createStatement();
+             var rows = sql.executeQuery("""
+                     SELECT id, last_heartbeat FROM devices
+                     WHERE last_heartbeat IS NOT NULL AND state!='REVOKED'
+                     """)) {
+            while (rows.next()) {
+                sessions.restore(rows.getString(1), Instant.parse(rows.getString(2)));
+            }
+        } catch (SQLException failure) {
+            throw storageError(failure);
+        }
+    }
+
+    void saveHeartbeat(String id, Instant receivedAt) {
+        if (!update("UPDATE devices SET last_heartbeat=? WHERE id=? AND state!='REVOKED'", receivedAt.toString(), id)) {
+            throw new IllegalStateException("Heartbeat not persisted");
+        }
+    }
+
+    // 仅用于退出，合并所有有变化的时间，避免每台设备分别同步磁盘。
+    void flush(DeviceSessions sessions) {
+        try {
+            writer.setAutoCommit(false);
+            sessions.flush(this::saveHeartbeat);
+            writer.commit();
+        } catch (SQLException failure) {
+            throw storageError(failure);
         }
     }
 
@@ -83,7 +125,7 @@ final class DeviceStore implements AutoCloseable {
         return update("DELETE FROM invitations WHERE id=?", id);
     }
 
-    boolean bind(byte[] codeHash, String id, byte[] credentialHash, String platform, String capabilities, Clock clock) {
+    synchronized boolean bind(byte[] codeHash, String id, byte[] credentialHash, String platform, String capabilities, Clock clock) {
         try (var transaction = writer.createStatement()) {
             // 先取得写锁再判断到期，避免等待另一个写者期间跨过截止时刻。
             transaction.execute("BEGIN IMMEDIATE");
@@ -146,13 +188,16 @@ final class DeviceStore implements AutoCloseable {
 
     boolean changeState(String id, State state) {
         if (state == State.REVOKED) {
-            return update("UPDATE devices SET state='REVOKED', credential_hash=NULL WHERE id=? AND state!='REVOKED'", id);
+            return update("""
+                    UPDATE devices SET state='REVOKED', credential_hash=NULL, last_heartbeat=NULL
+                    WHERE id=? AND state!='REVOKED'
+                    """, id);
         }
         return update("UPDATE devices SET state=? WHERE id=? AND state!='REVOKED' AND state!=?",
                 state.name(), id, state.name());
     }
 
-    private boolean update(String statement, Object... values) {
+    private synchronized boolean update(String statement, Object... values) {
         try (var sql = writer.prepareStatement(statement)) {
             for (int i = 0; i < values.length; i++) {
                 sql.setObject(i + 1, values[i]);
