@@ -37,7 +37,7 @@ public final class DeviceSessions {
     }
 
     /** 仅由中心在设备认证成功后调用，返回的句柄绑定到本次连接。 */
-    public Session connect(String deviceId) {
+    Session connect(String deviceId) {
         var session = new Session(deviceId, UUID.randomUUID());
         var state = devices.computeIfAbsent(deviceId, ignored -> new State());
         synchronized (state) {
@@ -72,6 +72,11 @@ public final class DeviceSessions {
             state.activeSessionId = null;
             return true;
         }
+    }
+
+    // 注册表在撤销落库后与接管、心跳、断开互斥调用。
+    void forget(String deviceId) {
+        devices.remove(deviceId);
     }
 
     public Snapshot snapshot(String deviceId) {
