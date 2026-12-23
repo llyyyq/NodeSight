@@ -1,5 +1,6 @@
 package io.github.llyyyq.nodesight.center.device;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -27,6 +28,9 @@ public interface DeviceAccess {
 
     /** 旧会话或已撤销的设备返回空。暂停的设备仍然接受心跳。 */
     Optional<State> heartbeat(DeviceSessions.Session session);
+
+    /** 异步上报保留中心入队前采集的 UTC 和同进程单调时间，不能用处理时刻替代。 */
+    Optional<State> heartbeat(DeviceSessions.Session session, Instant receivedAt, long receivedNanos);
 
     void disconnect(DeviceSessions.Session session);
 }

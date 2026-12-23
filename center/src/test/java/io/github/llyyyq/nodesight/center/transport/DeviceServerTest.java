@@ -19,6 +19,7 @@ import java.net.http.WebSocketHandshakeException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -31,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -411,9 +413,39 @@ class DeviceServerTest {
         }
     }
 
+    @Test
+    void d02QueuedHeartbeatKeepsBothIngressTimes() throws Exception {
+        var release = new CompletableFuture<Void>();
+        access.onHeartbeat = () -> release.orTimeout(5, TimeUnit.SECONDS).join();
+        var peer = connected();
+        try {
+            peer.send(heartbeat(access.current));
+            assertSame(access.current, access.beats.poll(5, TimeUnit.SECONDS));
+            Instant before = Instant.now();
+            long start = System.nanoTime();
+            peer.send(heartbeat(access.current));
+            // 同一连接先收到 Pong，证明第二条心跳已入队，第一条仍在处理中。
+            peer.expectPongBeforeAck();
+            long end = System.nanoTime();
+            Instant after = Instant.now();
+            Thread.sleep(Duration.ofSeconds(1));
+            release.complete(null);
+            assertEquals("ACTIVE", peer.read().path("state").asText());
+            assertEquals("ACTIVE", peer.read().path("state").asText());
+            assertSame(access.current, access.beats.poll());
+            assertAll(
+                    () -> assertFalse(access.receivedAt.isBefore(before) || access.receivedAt.isAfter(after)),
+                    () -> assertTrue(access.receivedNanos - start >= 0 && end - access.receivedNanos >= 0));
+        } finally {
+            release.complete(null);
+        }
+    }
+
     private static final class FakeAccess implements DeviceAccess {
         volatile Runnable beforeBind = () -> {};
         volatile Runnable onHeartbeat = () -> {};
+        volatile Instant receivedAt;
+        volatile long receivedNanos;
         volatile String platform;
         volatile List<String> capabilities;
         volatile State state = State.ACTIVE;
@@ -463,6 +495,13 @@ class DeviceServerTest {
 
         @Override
         public Optional<State> heartbeat(Session session) {
+            return heartbeat(session, Instant.now(), System.nanoTime());
+        }
+
+        @Override
+        public Optional<State> heartbeat(Session session, Instant receivedAt, long receivedNanos) {
+            this.receivedAt = receivedAt;
+            this.receivedNanos = receivedNanos;
             beats.add(session);
             onHeartbeat.run();
             return session == current ? Optional.of(state) : Optional.empty();

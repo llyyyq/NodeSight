@@ -30,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -153,6 +154,9 @@ class DeviceAccessIntegrationTest {
              var lock = DriverManager.getConnection("jdbc:sqlite:" + database);
              var sql = lock.createStatement()) {
             var network = new Network(client, server.port());
+            var existing = network.bind(registry.issue("existing").code());
+            var original = network.connect(existing);
+            original.heartbeat("ACTIVE");
             var request = network.bindRequest(registry.issue("new").code());
             sql.execute("BEGIN IMMEDIATE");
             var pending = client.sendAsync(request, HttpResponse.BodyHandlers.discarding());
@@ -160,6 +164,10 @@ class DeviceAccessIntegrationTest {
                 var writer = awaitStoreCall("bind");
                 assertFalse(Arrays.stream(writer).anyMatch(frame ->
                         frame.getClassName().startsWith("org.eclipse.jetty.")), "SQLite bind on Jetty callback");
+                original.heartbeat("ACTIVE");
+                var replacement = network.connect(existing);
+                original.peer().expectClosed();
+                replacement.heartbeat("ACTIVE");
                 assertFalse(pending.isDone());
             } finally {
                 sql.execute("ROLLBACK");
@@ -201,6 +209,42 @@ class DeviceAccessIntegrationTest {
                 assertTrue(rows.next());
                 assertEquals(2, rows.getInt(1));
             }
+        }
+    }
+
+    @Test
+    void d03TakeoverDiscardsQueuedFirstHeartbeat(@TempDir Path directory) throws Exception {
+        var database = directory.resolve("devices.db");
+        try (var registry = DeviceRegistry.open(database);
+             var client = certificate.client();
+             var server = start(registry);
+             var lock = DriverManager.getConnection("jdbc:sqlite:" + database);
+             var sql = lock.createStatement()) {
+            var network = new Network(client, server.port());
+            var writer = network.connect(network.bind(registry.issue("writer").code()));
+            var device = network.bind(registry.issue("target").code());
+            var original = network.connect(device);
+            var barrier = network.connect(network.bind(registry.issue("barrier").code()));
+            Connection replacement;
+            sql.execute("BEGIN IMMEDIATE");
+            try {
+                writer.sendHeartbeat();
+                awaitStoreCall("saveHeartbeat");
+                original.sendHeartbeat();
+                original.peer().expectPongBeforeAck();
+                replacement = network.connect(device);
+                original.peer().expectClosed();
+            } finally {
+                sql.execute("ROLLBACK");
+            }
+            writer.expectAck("ACTIVE");
+            // 首次心跳共用单线程队列，后发任务完成即表示旧任务已出队或取消。
+            barrier.heartbeat("ACTIVE");
+            var target = registry.devices().stream().filter(d -> d.deviceId().equals(device.deviceId()))
+                    .findFirst().orElseThrow();
+            assertNull(target.lastHeartbeatAt());
+            assertEquals(HeartbeatStatus.WAITING_FOR_HEARTBEAT, target.heartbeatStatus());
+            replacement.heartbeat("ACTIVE");
         }
     }
 

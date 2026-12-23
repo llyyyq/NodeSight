@@ -16,6 +16,7 @@ import org.eclipse.jetty.websocket.api.Callback;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -59,10 +60,12 @@ final class DeviceRoutes {
         });
     }
 
+    private record PendingHeartbeat(Session session, Instant receivedAt, long receivedNanos) {}
+
     // 关闭可能早于 connect 返回。交接句柄时只锁本连接，外部回调在锁外执行。
     private final class Connection {
         private static final int MAX_PENDING = 4;
-        private final ArrayDeque<Long> pending = new ArrayDeque<>();
+        private final ArrayDeque<PendingHeartbeat> pending = new ArrayDeque<>();
         private boolean acknowledged;
         private int overflow;
         private Runnable queued;
@@ -78,8 +81,8 @@ final class DeviceRoutes {
             return true;
         }
 
-        // 已校验的心跳仅需保留入队时刻。每条连接同时只占一个工作队列位置。
-        synchronized void offer(WsContext ctx) {
+        // 每条连接同时只占一个工作队列位置。
+        synchronized void offer(WsContext ctx, PendingHeartbeat beat) {
             if (closed) {
                 return;
             }
@@ -87,7 +90,7 @@ final class DeviceRoutes {
                 overflow++;
                 throw new RejectedExecutionException();
             }
-            pending.addLast(System.nanoTime());
+            pending.addLast(beat);
             if (pending.size() == 1) {
                 dispatch(ctx);
             }
@@ -95,9 +98,8 @@ final class DeviceRoutes {
 
         private void dispatch(WsContext ctx) {
             var executor = acknowledged ? work.regularBeats : work.firstBeats;
-            var handle = session;
-            long submitted = pending.getFirst();
-            queued = () -> processHeartbeat(ctx, this, handle, submitted);
+            var beat = pending.getFirst();
+            queued = () -> processHeartbeat(ctx, this, beat);
             executor.execute(queued);
         }
 
@@ -280,6 +282,8 @@ final class DeviceRoutes {
     }
 
     private void heartbeat(WsMessageContext ctx) {
+        long receivedNanos = System.nanoTime();
+        Instant receivedAt = Instant.now();
         try {
             Connection connection = ctx.attribute(HANDLE);
             Session session = connection.session;
@@ -290,7 +294,7 @@ final class DeviceRoutes {
                 reject(ctx);
                 return;
             }
-            connection.offer(ctx);
+            connection.offer(ctx, new PendingHeartbeat(session, receivedAt, receivedNanos));
         } catch (RejectedExecutionException full) {
             busy(ctx);
         } catch (IOException | RuntimeException failure) {
@@ -298,8 +302,9 @@ final class DeviceRoutes {
         }
     }
 
-    private void processHeartbeat(WsContext ctx, Connection connection, Session session, long submitted) {
-        if (work.expired(submitted)) {
+    private void processHeartbeat(WsContext ctx, Connection connection, PendingHeartbeat beat) {
+        Session session = beat.session();
+        if (work.expired(beat.receivedNanos())) {
             busy(ctx);
             return;
         }
@@ -309,7 +314,8 @@ final class DeviceRoutes {
             }
             DeviceAccess.State state;
             try {
-                state = access.heartbeat(session).orElse(DeviceAccess.State.REVOKED);
+                state = access.heartbeat(session, beat.receivedAt(), beat.receivedNanos())
+                        .orElse(DeviceAccess.State.REVOKED);
             } finally {
                 if (connection.finish()) {
                     disconnect(session);
