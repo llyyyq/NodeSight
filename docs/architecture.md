@@ -1,6 +1,6 @@
 # NodeSight 项目架构
 
-**面向 M1 的设计，尚无业务实现。** 用户行为和验收以[需求文档](requirements.md)为准。AI 助手的仓库入口见 [AGENTS.md](../AGENTS.md)。
+**面向 M1 的设计。** 目前已实现中心的[心跳与会话隔离](../center/README.md#心跳与会话隔离)。用户行为和验收以[需求文档](requirements.md)为准。AI 助手的仓库入口见 [AGENTS.md](../AGENTS.md)。
 
 ## 运行边界
 
@@ -27,7 +27,7 @@ flowchart TB
 
 ## 仓库布局
 
-当前[父工程](../pom.xml)只聚合 [center](../center/README.md)，已有命令行入口。下列业务包、Agent 和页面按首次交付创建。中心和两端 Agent 采用 Java，系统原生接口隔离在平台适配器内。具体依赖和打包取舍见[技术选型](technology-selection.md#组件选择)。`center` 下的名称是 Java 业务包，`agent` 和 `web` 下的名称是构建或发布边界。
+当前[父工程](../pom.xml)只聚合 [center](../center/README.md)，有命令行入口和 `device` 包的会话逻辑。其余业务包、Agent 和页面按首次交付创建。中心和两端 Agent 采用 Java，系统原生接口隔离在平台适配器内。具体依赖和打包取舍见[技术选型](technology-selection.md#组件选择)。`center` 下的名称是 Java 业务包，`agent` 和 `web` 下的名称是构建或发布边界。
 
 ```text
 center/          Java 后端，一个部署单元
@@ -53,7 +53,11 @@ tools/           仓库维护工具
 
 ### 设备与会话
 
-`device` 持有设备身份、授权状态和当前会话。新连接认证成功后替换旧会话。清理连接时同时核对设备和会话，旧连接迟到的断开事件不能清掉新连接。绑定和撤销需要持久化，重启后重新确认在线状态。心跳与指标新鲜度分别计算。
+[设备会话表](../center/src/main/java/io/github/llyyyq/nodesight/center/device/DeviceSessions.java)按设备维护当前会话和最后一次有效心跳。新连接通过认证后，由接入层申请新会话。心跳和断开回调必须携带建立连接时取得的会话标识。核对标识和更新状态在同一次原子操作内完成，避免旧回调覆盖新会话。
+
+[心跳判定](../center/src/main/java/io/github/llyyyq/nodesight/center/device/Heartbeat.java)使用中心进程内的单调时钟计算间隔。中心接收时的 UTC 时刻用于展示，系统校时不改变超时边界。连接替换或断开保留历史心跳，新连接需收到自己的心跳才能判在线。心跳与指标新鲜度分别计算。
+
+当前仅在内存中模拟已认证连接。后续由 `device` 持有设备身份和授权状态，持久化绑定与撤销，重启后重新确认在线状态。
 
 ### 指标与告警
 

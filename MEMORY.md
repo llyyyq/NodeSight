@@ -2,15 +2,15 @@
 
 ## 当前进度
 
-[Java 中心工程](center/README.md)已初始化。Windows 上用 JDK 21 执行 `.\mvnw.cmd clean verify` 通过，JAR 的 `--version` 输出 `NodeSight Center 0.1.0-SNAPSHOT`。当前只验证构建与命令行。下一步是 `center.device` 心跳与会话隔离试点，先用可控时钟写失败测试。
+M1a [心跳与会话隔离](center/README.md#心跳与会话隔离)已在 `dev` 集成。Windows 上用 JDK 21 执行 `.\mvnw.cmd clean verify` 通过。当前只在内存中模拟已认证连接，尚未启动网络服务。待独立复现、`code-review` 审查及两位主理终审。
 
 ## 未完成事项
 
-待开发的 M1a 试点只覆盖 [D02、D03](docs/requirements.md#91-m1a--设备和数据) 的会话部分。各场景独立运行。中心正常，同一设备的新会话 B 已通过认证并取代 A，中心在第 0 秒收到 B 最后一次有效心跳。依据见[设备状态](docs/requirements.md#32-打开总览能区分谁失去了联系)和[会话契约](contracts/README.md#身份与会话)。
+本次试点只覆盖 [D02、D03](docs/requirements.md#91-m1a--设备和数据) 的会话部分。各场景独立运行。中心正常，同一设备的新会话 B 已通过认证并取代 A，中心在第 0 秒收到 B 最后一次有效心跳。依据见[设备状态](docs/requirements.md#32-打开总览能区分谁失去了联系)和[会话契约](contracts/README.md#身份与会话)。
 
-- [ ] **旧连接断开**　第 10 秒才收到 A 的断开回调，当前会话仍为 B，设备不因 A 断开而掉线。
-- [ ] **旧心跳迟到**　第 20 秒收到 A 的心跳，B 的最后心跳时间不变，第 30 秒仍显示“上报超时”。
-- [ ] **超时边界**　B 未再发心跳，29 秒 999 毫秒时仍在线，恰好第 30 秒显示“上报超时”。
+- [x] **旧连接断开**　第 10 秒才收到 A 的断开回调，当前会话仍为 B，设备不因 A 断开而掉线。验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dtest=DeviceSessionsTest#d03LateDisconnectLeavesReplacementOnline" test` 通过。
+- [x] **旧心跳迟到**　第 20 秒收到 A 的心跳，B 的最后心跳时间不变，第 30 秒仍显示“上报超时”。验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dtest=DeviceSessionsTest#d03LateHeartbeatCannotPostponeTimeout" test` 通过。
+- [x] **超时边界**　B 未再发心跳，29 秒 999 毫秒时仍在线，恰好第 30 秒显示“上报超时”。验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dtest=DeviceSessionsTest#d02TimesOutAtExactlyThirtySeconds" test` 通过。
 - [ ] **独立复现**　让没有聊天历史和专用插件的 AI 仅凭仓库找到实现、测试和命令，分别重跑旧连接断开、旧心跳迟到、超时边界并报告结果。复现前保留这三项及其验证记录。
 
 即使四项通过，仍需另验指标过期、重连不补传、历史缺口、重复及乱序样本。完整验收见 [M1a](docs/requirements.md#91-m1a--设备和数据)。

@@ -1,6 +1,6 @@
 # NodeSight Center
 
-当前交付 Java 管理中心的构建和命令行入口。运行 `--version` 输出构建版本后退出。此阶段不监听端口、不访问数据库，也没有接入设备。
+当前交付命令行自检和[心跳与会话隔离](#心跳与会话隔离)逻辑。运行 `--version` 输出构建版本后退出。会话试点通过单元测试运行，不监听端口、不访问数据库，也没有接入真实设备。
 
 ## 构建与运行
 
@@ -32,7 +32,35 @@
 
 - [中心构建文件](pom.xml)配置可执行 JAR 的入口与版本。当前只有测试依赖。
 - [命令行入口](src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java)和[对应测试](src/test/java/io/github/llyyyq/nodesight/center/NodeSightCenterTest.java)使用平行的包路径。只跑中心测试可执行 `.\mvnw.cmd -pl center test` 或 `./mvnw -pl center test`。
-- 测试报告位于 `center/target/surefire-reports/`。命令行测试验证开发版本、用法和错误处理。[设备会话试点](../MEMORY.md#未完成事项)仍待开发。
+- 测试报告位于 `center/target/surefire-reports/`。命令行测试验证开发版本、用法和错误处理。
+
+## 心跳与会话隔离
+
+[会话管理](src/main/java/io/github/llyyyq/nodesight/center/device/DeviceSessions.java)接收已认证的设备编号，为每次连接签发新的会话标识。接入层应将返回的会话绑定到该连接，处理心跳和断开时传回原会话。若回调到达时按设备编号重新查找当前会话，旧事件就可能被误认成新事件。
+
+[心跳判定](src/main/java/io/github/llyyyq/nodesight/center/device/Heartbeat.java)按中心接收时刻计算。以下是内存中的判定结果，页面还需另行考虑授权与中心可用性。
+
+| 条件 | 状态 |
+|---|---|
+| 从未收到有效心跳 | `WAITING_FOR_HEARTBEAT` |
+| 最后一次有效心跳未满 30 秒，来自当前会话 | `ONLINE` |
+| 最后一次有效心跳未满 30 秒，原连接已断开或被替换 | `WAITING_FOR_HEARTBEAT` |
+| 最后一次有效心跳已满 30 秒 | `REPORT_TIMEOUT` |
+
+从仓库根目录运行以下命令。每条命令单独执行一个[会话交互测试](src/test/java/io/github/llyyyq/nodesight/center/device/DeviceSessionsTest.java)，预期各通过 1 项。测试控制时间推进，无需等待 30 秒。Linux 或 macOS 将 `.\mvnw.cmd` 换成 `./mvnw`。
+
+```powershell
+# D03 旧连接在第 10 秒断开，新连接仍在线
+.\mvnw.cmd -pl center "-Dtest=DeviceSessionsTest#d03LateDisconnectLeavesReplacementOnline" test
+
+# D03 旧心跳在第 20 秒到达，新连接仍在第 30 秒超时
+.\mvnw.cmd -pl center "-Dtest=DeviceSessionsTest#d03LateHeartbeatCannotPostponeTimeout" test
+
+# D02 第 29.999 秒在线，恰好第 30 秒超时
+.\mvnw.cmd -pl center "-Dtest=DeviceSessionsTest#d02TimesOutAtExactlyThirtySeconds" test
+```
+
+[时间边界测试](src/test/java/io/github/llyyyq/nodesight/center/device/HeartbeatTest.java)还覆盖纳秒计数回绕。试点仅涉及 [D02、D03](../docs/requirements.md#91-m1a--设备和数据) 中的会话逻辑，指标新鲜度、历史缺口和去重等仍需联调。
 
 ## 更新构建工具
 
