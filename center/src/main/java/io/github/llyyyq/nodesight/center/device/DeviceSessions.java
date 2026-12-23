@@ -31,7 +31,7 @@ public final class DeviceSessions {
     private final ConcurrentHashMap<String, State> devices = new ConcurrentHashMap<>();
     private final LongSupplier nanoTime;
     private final Clock clock;
-    private final long startedNanos;
+    private volatile Long readyNanos;
     private final BiConsumer<String, Instant> persistFirst;
 
     public DeviceSessions() {
@@ -44,9 +44,14 @@ public final class DeviceSessions {
 
     DeviceSessions(LongSupplier nanoTime, Clock clock, BiConsumer<String, Instant> persistFirst) {
         this.nanoTime = Objects.requireNonNull(nanoTime);
-        this.startedNanos = nanoTime.getAsLong();
         this.persistFirst = persistFirst;
         this.clock = Objects.requireNonNull(clock);
+    }
+
+    synchronized void markReady() {
+        if (readyNanos == null) {
+            readyNanos = nanoTime.getAsLong();
+        }
     }
 
     // 启动时只导入展示时间，不能从持久化数据构造有效会话。
@@ -123,7 +128,8 @@ public final class DeviceSessions {
         synchronized (state) {
             var last = state.lastHeartbeat;
             if (last == null && state.persistedAt != null) {
-                var status = nanoTime.getAsLong() - startedNanos < RECOVERY_NANOS
+                Long ready = readyNanos;
+                var status = ready == null || nanoTime.getAsLong() - ready < RECOVERY_NANOS
                         ? HeartbeatStatus.RECOVERING : HeartbeatStatus.REPORT_TIMEOUT;
                 return new Snapshot(state.activeSessionId, state.persistedAt, status);
             }

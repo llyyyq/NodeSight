@@ -84,6 +84,7 @@ public final class NodeSightCenter {
             }
             try (var registry = DeviceRegistry.open(directory.resolve("nodesight.db"));
                  var server = DeviceServer.start(registry, keys, password, port)) {
+                registry.markReady();
                 out.println("https://127.0.0.1:" + server.port());
                 if (out.checkError()) {
                     return 1;

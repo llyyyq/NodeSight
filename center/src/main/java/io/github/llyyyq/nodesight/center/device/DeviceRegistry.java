@@ -71,6 +71,11 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         }
     }
 
+    /** 网络入口开始接收连接后调用，仅首次通知启动恢复计时。 */
+    public void markReady() {
+        sessions.markReady();
+    }
+
     public synchronized Invitation issue(String alias) {
         validateAlias(alias);
         var invitation = new Invitation(UUID.randomUUID().toString(), token(16), clock.instant().plusSeconds(600));
