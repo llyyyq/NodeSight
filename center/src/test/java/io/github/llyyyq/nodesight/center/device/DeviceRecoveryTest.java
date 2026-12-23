@@ -70,6 +70,7 @@ class DeviceRecoveryTest {
         }
         nanos.addAndGet(TimeUnit.DAYS.toNanos(1));
         try (var registry = open()) {
+            registry.markReady();
             var devices = registry.devices();
             assertEquals(last, devices.getFirst().lastHeartbeatAt());
             assertEquals(RECOVERING, devices.getFirst().heartbeatStatus());
@@ -83,6 +84,57 @@ class DeviceRecoveryTest {
             assertEquals(WAITING_FOR_HEARTBEAT, registry.devices().getLast().heartbeatStatus());
             assertEquals(ACTIVE, registry.heartbeat(fresh).orElseThrow());
             assertEquals(ONLINE, registry.devices().getFirst().heartbeatStatus());
+        }
+    }
+
+    @Test
+    void d02SlowStartupDoesNotConsumeOrExtendRecoveryWindow() {
+        try (var registry = open()) {
+            assertTrue(registry.heartbeat(connect(registry, bind(registry))).isPresent());
+        }
+        try (var registry = open()) {
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(45));
+            assertEquals(RECOVERING, registry.devices().getFirst().heartbeatStatus());
+            registry.markReady();
+            nanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(29_999));
+            assertEquals(RECOVERING, registry.devices().getFirst().heartbeatStatus());
+            registry.markReady();
+            nanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(1));
+            assertEquals(REPORT_TIMEOUT, registry.devices().getFirst().heartbeatStatus());
+            registry.markReady();
+            assertEquals(REPORT_TIMEOUT, registry.devices().getFirst().heartbeatStatus());
+        }
+    }
+
+    @Test
+    void d02ReadinessPreservesEarlyHeartbeatAndLaterConfirmation() {
+        DeviceAccess.Registration early;
+        DeviceAccess.Registration later;
+        DeviceSessions.Session old;
+        try (var registry = open()) {
+            early = bind(registry);
+            later = bind(registry);
+            old = connect(registry, early);
+            assertTrue(registry.heartbeat(old).isPresent());
+            assertTrue(registry.heartbeat(connect(registry, later)).isPresent());
+        }
+        try (var registry = open()) {
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(40));
+            var current = connect(registry, early);
+            assertTrue(registry.heartbeat(current).isPresent());
+            var receivedAt = clock.instant();
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            registry.markReady();
+            registry.disconnect(old);
+            assertTrue(registry.heartbeat(old).isEmpty());
+            var devices = registry.devices();
+            assertEquals(ONLINE, devices.getFirst().heartbeatStatus());
+            assertEquals(receivedAt, devices.getFirst().lastHeartbeatAt());
+            assertEquals(RECOVERING, devices.getLast().heartbeatStatus());
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(29));
+            assertTrue(registry.heartbeat(connect(registry, later)).isPresent());
+            assertEquals(REPORT_TIMEOUT, registry.devices().getFirst().heartbeatStatus());
+            assertEquals(ONLINE, registry.devices().getLast().heartbeatStatus());
         }
     }
 
@@ -157,6 +209,7 @@ class DeviceRecoveryTest {
         }
         try (var registry = DeviceRegistry.open(database(), Clock.fixed(start.minusSeconds(100), ZoneOffset.UTC),
                 nanos::get)) {
+            registry.markReady();
             assertEquals(RECOVERING, registry.devices().getFirst().heartbeatStatus());
             nanos.addAndGet(TimeUnit.SECONDS.toNanos(30));
             assertEquals(REPORT_TIMEOUT, registry.devices().getFirst().heartbeatStatus());
