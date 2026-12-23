@@ -269,6 +269,7 @@ class DeviceRegistryTest {
         try (var registry = DeviceRegistry.open(database(), clock); var pool = Executors.newFixedThreadPool(2)) {
             var first = registry.bind(registry.issue("one").code(), "linux", List.of()).orElseThrow();
             var session = registry.connect(first.deviceId(), first.credential(), () -> {}).orElseThrow();
+            assertTrue(registry.heartbeat(session).isPresent());
             var code = registry.issue("two").code();
             var binding = pool.submit(() -> {
                 binder.set(Thread.currentThread());

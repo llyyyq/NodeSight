@@ -1,5 +1,6 @@
 package io.github.llyyyq.nodesight.center;
 
+import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
 import io.github.llyyyq.nodesight.center.transport.TestCertificate;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -106,7 +107,12 @@ class NodeSightCenterTest {
 
     @Test
     void d04OnlyOneProcessOwnsDirectoryUntilQuitOrEof(@TempDir Path directory) throws Exception {
-        var data = directory.resolve("本机 数据");
+        var data = Files.createDirectory(directory.resolve("本机 数据"));
+        try (var registry = DeviceRegistry.open(data.resolve("nodesight.db"))) {
+            var device = registry.bind(registry.issue("重启 设备").code(), "linux", List.of()).orElseThrow();
+            var session = registry.connect(device.deviceId(), device.credential(), () -> {}).orElseThrow();
+            assertTrue(registry.heartbeat(session).isPresent());
+        }
         for (String exit : List.of("quit", "")) {
             var child = launch(data, certificate.keyStore(), certificate.password());
             try {
@@ -120,11 +126,15 @@ class NodeSightCenterTest {
                     var message = assertSafeFailure(data, certificate.keyStore(), certificate.password());
                     assertTrue(message.contains("already in use"));
                 }
-                input.write("issue 中文 别名\n" + exit + "\n");
+                input.write("list\nissue 中文 别名\n" + exit + "\n");
                 input.close();
                 assertTrue(child.waitFor(15, TimeUnit.SECONDS));
                 assertEquals(0, child.exitValue());
-                assertTrue(output.lines().anyMatch(line -> line.startsWith("issued id=")));
+                assertEquals("devices=1", output.readLine());
+                String listing = output.readLine();
+                assertTrue(listing.contains("heartbeatStatus=RECOVERING"));
+                assertTrue(listing.contains("alias=重启 设备"));
+                assertTrue(output.readLine().startsWith("issued id="));
                 var logs = new String(child.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
                 assertFalse(logs.contains(certificate.password()));
                 assertFalse(logs.contains(certificate.keyStore().getFileName().toString()));
