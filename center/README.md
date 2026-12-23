@@ -1,10 +1,10 @@
 # NodeSight Center
 
-当前交付命令行自检和[心跳与会话隔离](#心跳与会话隔离)逻辑。运行 `--version` 输出构建版本后退出。会话试点通过单元测试运行，不监听端口、不访问数据库，也没有接入真实设备。
+中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定和 WSS 心跳。所有者通过启动进程的本机终端管理设备。
 
 ## 构建与运行
 
-以下命令均从仓库根目录执行。推荐 JDK 21，编译目标为 Java 21。首次运行 [Maven Wrapper](../.mvn/wrapper/maven-wrapper.properties) 时需要从 Maven Central 下载并校验 Maven 3.9.11，随后获取构建插件和 JUnit 依赖。本机无需另装 Maven 或 Node.js 来构建 Java 模块。
+以下命令均从仓库根目录执行。推荐 JDK 21，编译目标为 Java 21。首次运行 [Maven Wrapper](../.mvn/wrapper/maven-wrapper.properties) 时需要从 Maven Central 下载并校验 Maven 3.9.11，随后获取构建插件、运行库和测试依赖。本机无需另装 Maven 或 Node.js 来构建 Java 模块。
 
 ### Windows
 
@@ -28,24 +28,63 @@
 
 第一条命令应显示 Maven 3.9.11 和 Java 21 或更高版本。构建通过后，最后一条应打印 `NodeSight Center` 和[父工程](../pom.xml)中的版本，退出码为 0。直接从 IDE 运行类时没有 JAR 清单，显示 `dev`。去掉最后一条命令的 `--version` 会打印用法并以 0 退出。将它换成 `--unknown` 会向标准错误输出用法，退出码为 2。运行后立即在 PowerShell 中查看 `$LASTEXITCODE`，在 Linux 或 macOS 终端中用 `echo $?`。
 
+## 启动本机中心
+
+打包后保留 `center/target/nodesight-center.jar` 和它同级的 `lib/` 目录。以下示例在 Windows 的交互式 PowerShell 7 中运行。选用仅你可访问的本机目录，避免把数据库、私钥和控制台输出放进仓库或共享日志。
+
+首次试用时可用 JDK 的 `keytool` 创建一份临时测试证书。按提示设置密钥库密码。已有适用的 PKCS12 文件时跳过生成步骤，改用自己的路径。
+
+```powershell
+$homeDir = Join-Path $HOME '.nodesight-local'
+New-Item -ItemType Directory -Path $homeDir -Force | Out-Null
+$keys = Join-Path $homeDir 'center.p12'
+& (Join-Path $env:JAVA_HOME 'bin\keytool.exe') -genkeypair -alias nodesight -keyalg EC -groupname secp256r1 -validity 30 -storetype PKCS12 -keystore $keys -dname 'CN=localhost' -ext 'SAN=IP:127.0.0.1,DNS:localhost'
+```
+
+每次启动时运行以下命令。如果重开终端，先重新设置 `$homeDir` 和 `$keys`。
+
+```powershell
+& (Join-Path $env:JAVA_HOME 'bin\java.exe') -jar .\center\target\nodesight-center.jar serve $homeDir $keys 8443
+```
+
+- 在终端提示时输入密码。无交互终端时，可由启动方通过进程环境变量 `NODESIGHT_TLS_PASSWORD` 提供。不要在命令行里写密码。控制好该进程的标准输入与输出，能写入标准输入的程序也能执行管理命令。
+- 看到 `https://127.0.0.1:8443` 即表示服务就绪。省略端口时使用 8443，填 `0` 自动选空闲端口。当前运行错误以 1 退出，参数错误以 2 退出。数据目录内的 `nodesight.db` 保存设备和授权，每个目录只允许一个中心运行。保留 `nodesight.lock`，文件存在本身不代表进程仍在运行。
+- 这是[设备接口](../contracts/README.md#设备接入-v1)，目前没有网页。自建客户端须单独信任对应的公开证书并校验主机名。不要分发私钥、全局信任测试证书或跳过验证。下方自动化联调会自己生成测试证书并启动服务，无需手工启动。
+
+### 本机管理命令
+
+在中心进程中输入 `help` 查看用法。可先试 `issue 开发机`，再用返回的 `id` 取消这次签发。只有客户端用 `code` 成功兑换后，设备才出现在 `list` 中。 别名用字母、汉字或数字开头，可包含空格、点、下划线、短横线和括号。避免使用外观像绑定码或凭证的字符串。
+
+| 命令 | 结果 |
+|---|---|
+| `issue <别名>` | 返回绑定编号、一次性绑定码和到期时间。只向目标设备提供绑定码，10 分钟内有效。 |
+| `cancel <绑定编号>` | 取消未使用的绑定码。这里使用 `id`，不要粘贴 `code`。 |
+| `list` | 按 `deviceId` 区分同名设备，查看平台、能力、首次接入时间、权限和最后心跳。 |
+| `rename <deviceId> <新别名>` | 修改绑定后的显示名称。 |
+| `pause <deviceId>`、`resume <deviceId>` | 暂停或恢复。暂停期间仍可收到心跳，查看时先看权限 `state`。 |
+| `revoke <deviceId>` | 关闭连接，清除心跳恢复记录，永久作废旧凭证。重新接入须签发新码。 |
+| `quit` | 正常停机。输入流结束也会停机。 |
+
 ## 开发与验证
 
-- [中心构建文件](pom.xml)配置可执行 JAR 的入口与版本。当前只有测试依赖。
-- [命令行入口](src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java)和[对应测试](src/test/java/io/github/llyyyq/nodesight/center/NodeSightCenterTest.java)使用平行的包路径。只跑中心测试可执行 `.\mvnw.cmd -pl center test` 或 `./mvnw -pl center test`。
-- 测试报告位于 `center/target/surefire-reports/`。命令行测试验证开发版本、用法和错误处理。
+- [中心构建文件](pom.xml)配置 JAR 清单和运行库复制。[命令行入口](src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java)负责启动和退出，[入口测试](src/test/java/io/github/llyyyq/nodesight/center/NodeSightCenterTest.java)覆盖参数、独占目录与停机。
+- 从根目录运行 `.\mvnw.cmd -pl center "-Dtest=DeviceAccessIntegrationTest" test`，用临时数据库和 JDK 客户端验证[绑定、重连、暂停与撤销](src/test/java/io/github/llyyyq/nodesight/center/transport/DeviceAccessIntegrationTest.java)。Linux 和 macOS 使用 `./mvnw`。报告位于 `center/target/surefire-reports/`。
 
 ## 心跳与会话隔离
 
-[会话管理](src/main/java/io/github/llyyyq/nodesight/center/device/DeviceSessions.java)接收已认证的设备编号，为每次连接签发新的会话标识。接入层应将返回的会话绑定到该连接，处理心跳和断开时传回原会话。若回调到达时按设备编号重新查找当前会话，旧事件就可能被误认成新事件。
+[会话管理](src/main/java/io/github/llyyyq/nodesight/center/device/DeviceSessions.java)接收已认证的设备编号，为每次连接签发新的会话标识。接入层将返回的会话绑定到该连接，处理心跳和断开时传回原会话。若回调到达时按设备编号重新查找当前会话，旧事件就可能被误认成新事件。
 
-[心跳判定](src/main/java/io/github/llyyyq/nodesight/center/device/Heartbeat.java)按中心接收时刻计算。以下是内存中的判定结果，页面还需另行考虑授权与中心可用性。
+[心跳判定](src/main/java/io/github/llyyyq/nodesight/center/device/Heartbeat.java)按中心接收时刻计算。`list` 先看授权状态 `state`。暂停和撤销时优先显示权限，心跳状态列显示 `-`。以下为 `ACTIVE` 设备的心跳状态。
 
 | 条件 | 状态 |
 |---|---|
 | 从未收到有效心跳 | `WAITING_FOR_HEARTBEAT` |
-| 最后一次有效心跳未满 30 秒，来自当前会话 | `ONLINE` |
-| 最后一次有效心跳未满 30 秒，原连接已断开或被替换 | `WAITING_FOR_HEARTBEAT` |
-| 最后一次有效心跳已满 30 秒 | `REPORT_TIMEOUT` |
+| 重启前有心跳，重启后未满 30 秒且尚未收到新心跳 | `RECOVERING` |
+| 本次启动后最后一次有效心跳未满 30 秒，来自当前会话 | `ONLINE` |
+| 本次启动后最后一次有效心跳未满 30 秒，原连接已断开或被替换 | `WAITING_FOR_HEARTBEAT` |
+| 本次启动的最后心跳已满 30 秒，或重启确认期满仍未收到新心跳 | `REPORT_TIMEOUT` |
+
+中心正常退出会保存最后心跳。异常结束时，已落盘的时间可能早于实际最后心跳。恢复规则见[中心重启说明](../docs/architecture.md#中心重启后如何重新确认)。
 
 从仓库根目录运行以下命令。每条命令单独执行一个[会话交互测试](src/test/java/io/github/llyyyq/nodesight/center/device/DeviceSessionsTest.java)，预期各通过 1 项。测试控制时间推进，无需等待 30 秒。Linux 或 macOS 将 `.\mvnw.cmd` 换成 `./mvnw`。
 

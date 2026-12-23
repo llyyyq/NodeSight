@@ -1,6 +1,6 @@
 # NodeSight M1 技术选型
 
-**首版决策 · 2026-12-23**　面向一位所有者、一台 Windows 开发机和一台 Linux 服务器或虚拟机。首版计划交付三个可独立启动的程序，中心和 Linux Agent 可以同机。Windows 单独运行时也能完成本机排障。当前已启动[中心会话试点](../center/README.md#心跳与会话隔离)，文中的性能实测仅覆盖运行时体积和模拟数据占用。
+**首版决策 · 2026-12-23**　面向一位所有者、一台 Windows 开发机和一台 Linux 服务器或虚拟机。首版计划交付三个可独立启动的程序，中心和 Linux Agent 可以同机。Windows 单独运行时也能完成本机排障。当前已实现[中心本机接入](../center/README.md#启动本机中心)。已测运行库、裁剪运行时与模拟存储的体积，整机性能仍待联调。
 
 **部署成本**　管理中心使用一个对外 TLS 端口和本地数据目录。两端 Agent 主动连出，Windows 本机页只监听回环地址。用户无需额外部署数据库、消息队列、前端服务或独立浏览器内核。
 
@@ -20,14 +20,16 @@
 | 页面 | [Vue 3](https://vuejs.org/guide/quick-start.html)、严格 TypeScript、[Vite](https://vite.dev/guide/)，中心曲线按需加载 [uPlot](https://github.com/leeoniya/uPlot) | Node.js 24 仅用于构建与检查。中心页和本机页分别构建、随各自程序分发，复用系统浏览器。本机页无需公网资源。曲线渲染要自行处理缩放、缺口与键盘访问。 |
 | 验证 | [JUnit 6 Jupiter](https://docs.junit.org/current/overview.html)、可控时钟、临时 SQLite 文件、真实 Windows 与 Linux 联调 | 先验证状态和时间边界，再接入网络。两端对同一组契约样例做正反例测试。涉及权限、打包、托盘和采样开销的结论必须有目标平台证据。 |
 
-**版本与构建。** [Wrapper](../.mvn/wrapper/maven-wrapper.properties) 固定 Maven 3.9.11 和发行包的 SHA-256。[父 POM](../pom.xml) 固定构建插件和 JUnit 6 的版本，编译设 `release=21`。[中心工程](../center/README.md#构建与运行)已在 Windows、JDK 21.0.9 和空缓存下通过 `.\mvnw.cmd clean verify`。使用 JDK 17 时，构建会在校验阶段提示切换 JDK。前端开发时提交锁文件并用 `npm ci`。发布采用有维护的 Temurin 21 补丁版，构建记录写明具体版本。本机测量用的 JDK 不随产品发布。
+**版本与构建。** [Wrapper](../.mvn/wrapper/maven-wrapper.properties) 固定 Maven 3.9.11 和发行包的 SHA-256。[父 POM](../pom.xml) 固定构建插件和 JUnit 6 的版本，编译设 `release=21`。[中心工程](../center/README.md#构建与运行)在 Windows 和 JDK 21.0.9 下验证，根目录执行 `.\mvnw.cmd clean verify`。使用 JDK 17 时，构建会在校验阶段提示切换 JDK。前端开发时提交锁文件并用 `npm ci`。发布采用有维护的 Temurin 21 补丁版，构建记录写明具体版本。本机测量用的 JDK 不随产品发布。
+
+[中心依赖](../center/pom.xml)由父 POM 固定版本，当前使用 Javalin 7.3.0、Jackson Databind 2.23.1、SQLite JDBC 3.55.0.0 和 SLF4J Simple 2.0.20。本次解析出的 Jetty Server 为 12.1.15。打包将运行库复制到 JAR 同级的 `lib/`，通过清单引用。升级依赖后使用 `clean verify` 清除上次构建的旧版本。
 
 ## 端到端路径
 
 ### 连接与授权
 
-- **一个入口。** 默认由 [Javalin SSL 插件](https://javalin.io/plugins/ssl-helpers) 加载证书，明确设置 `insecure=false` 关闭明文监听。开发用受信测试 CA，始终验证证书和主机名。公网长期部署优先由同机 [Caddy](https://caddyserver.com/docs/automatic-https) 续签证书，中心上游仅监听回环地址，核验 WSS 升级与 SSE 及时刷新。两种部署方式择一。
-- **所有者。** 登录口令交给维护中的 [Argon2id 密码哈希库](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)。所有者使用服务端会话，Cookie 启用 `Secure`、`HttpOnly`、`SameSite`，写请求校验 CSRF。登录与绑定限流。绑定码按[首次接入](requirements.md#31-首次接入)原子消费，重启可要求重新登录。
+- **一个入口。** [设备服务](../center/src/main/java/io/github/llyyyq/nodesight/center/transport/DeviceServer.java)直接配置 Jetty 的 TLS 连接器，从 PKCS12 加载证书和私钥。本次在 Maven Central 未找到与 Javalin 7.3.0 同版本的 SSL 插件。直接复用现有 Jetty 依赖，并将监听地址固定为 `127.0.0.1`。客户端验证证书和主机名。公网长期部署计划由同机 [Caddy](https://caddyserver.com/docs/automatic-https) 续签证书，届时另验反向代理、来源限流、WSS 升级与 SSE 刷新。
+- **所有者。** 本阶段用受控本机终端管理设备。远程页面上线前，计划把登录口令交给维护中的 [Argon2id 密码哈希库](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)。所有者使用服务端会话，Cookie 启用 `Secure`、`HttpOnly`、`SameSite`，写请求校验 CSRF。登录与绑定限流。绑定码按[首次接入](requirements.md#31-首次接入)原子消费，重启可要求重新登录。
 - **设备。** 独立设备凭证走认证头。升级前用 [`wsBeforeUpgrade`](https://javalin.io/documentation#websockets) 校验设备，拒绝浏览器来源的设备连接。仅靠普通 HTTP 路由过滤会漏掉升级请求。逐条核对当前设备、会话、权限与消息大小，撤销时关闭旧连接。令牌不进 URL 和日志。[WebSocket 安全要点](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
 - **联合任务。** Windows 只提交契约允许的摘要。所有者在中心同源页登录，确认对应发起编号、目标和共享范围，中心核对两端授权。本机页不接触中心 Cookie。Linux 准备和执行时都重查本机许可。任务按[准备、采样、回执期限](requirements.md#52-不完整的诊断也要有用)收口，晚到事件不重启任务。中心故障时本机仍可独立完成观察。
 
@@ -64,7 +66,9 @@
 
 ## 体积与容量实测
 
-以下为选型实验，均未运行 NodeSight 业务代码。1 MiB 按 1,048,576 字节计算。
+**中心运行库**　Windows、JDK 21.0.9 下执行 `clean verify`，`center/target/lib/` 共 41 个 JAR，合计 22,095,429 字节（21.07 MiB）。只统计运行依赖，不含业务 JAR、JRE 和数据目录。完整发行包及常驻内存另测。
+
+以下为早期选型实验，均未运行 NodeSight 业务代码。1 MiB 按 1,048,576 字节计算。
 
 ### Windows 运行时
 
@@ -145,6 +149,7 @@ PRAGMA page_count;
 | 阶段 | 最小交付及复评依据 |
 |---|---|
 | M1a 首个试点 | `center.device` 用可控时钟验证会话隔离和 30 秒边界。见[四项验证记录](../MEMORY.md#会话试点验证记录)及[分场景命令](../center/README.md#心跳与会话隔离)。验证时无需启动 Web 容器或数据库。 |
+| M1a 设备接入 | 在回环 TLS 端口使用 JDK 客户端和临时 SQLite 库，核对绑定、会话、权限、重启与拒绝路径。验证范围见[中心说明](../center/README.md#开发与验证)。 |
 | M1a 联调 | 先用样例跑通绑定、一个指标、中心显示和断开重连。双端联调前补齐字段、单位、缺失原因与契约测试。完成 D01–D06，记录第一份整机基线。 |
 | M1b 与 M1c | 验证告警窗口、离线排障、页面隔离及脱敏。再验证联合任务授权、超时、部分结果和重启，最后按[首版验收](requirements.md#93-m1c--联合诊断)回归。 |
 | 实测超预算 | 先定位分配、线程、查询计划和慢消费者。中心鉴权与运维负担过高时，同负载对照 Spring Boot。SQLite 写队列持续积压且短事务与索引优化无效时，对照 PostgreSQL。采集端按[平台采集](#平台采集)逐层替换，每次只变一个因素并重跑原场景。 |

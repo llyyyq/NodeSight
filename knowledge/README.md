@@ -4,11 +4,12 @@
 
 ## 当前实现状态
 
-- **Java 工程**　[父 POM](../pom.xml) 聚合 [center](../center/pom.xml)。[命令行入口](../center/src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java) 只支持用法与版本自检。运行方法见[中心构建说明](../center/README.md#构建与运行)。
-- **中心会话**　[会话管理](../center/src/main/java/io/github/llyyyq/nodesight/center/device/DeviceSessions.java)和[心跳判定](../center/src/main/java/io/github/llyyyq/nodesight/center/device/Heartbeat.java)已在内存中实现。当前由测试模拟认证后的连接，尚未接入网络层。只覆盖 D02、D03 的会话部分。
+- **Java 工程**　[父 POM](../pom.xml) 聚合 [center](../center/pom.xml)。[命令行入口](../center/src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java) 负责用法、版本自检、启动与退出。运行方法见[中心构建说明](../center/README.md#构建与运行)。
+- **设备接入**　[本机管理](../center/src/main/java/io/github/llyyyq/nodesight/center/OwnerConsole.java)和[设备路由](../center/src/main/java/io/github/llyyyq/nodesight/center/transport/DeviceRoutes.java)分别调用[注册表](../center/src/main/java/io/github/llyyyq/nodesight/center/device/DeviceRegistry.java)。沿 [DeviceAccess](../center/src/main/java/io/github/llyyyq/nodesight/center/device/DeviceAccess.java) 核对设备侧可用操作。授权与心跳恢复记录保存在 SQLite，连接与活动会话在内存中。
+- **中心会话**　[会话管理](../center/src/main/java/io/github/llyyyq/nodesight/center/device/DeviceSessions.java)和[心跳判定](../center/src/main/java/io/github/llyyyq/nodesight/center/device/Heartbeat.java)已接入 WSS。联调使用本机回环网络和 JDK 测试客户端。
 - **已实现**　[文档检查工具](../tools/check-docs.mjs)。它检查路径、标题、索引、验收编号和共享记忆。修改检查逻辑后用 `node --test tools/check-docs.test.mjs` 运行[交接回归测试](../tools/check-docs.test.mjs)。
-- **设计与样例**　[产品需求](../docs/requirements.md)、[架构](../docs/architecture.md)、[技术选型](../docs/technology-selection.md)、[契约](../contracts/README.md)和 [CPU 样例](../contracts/examples/metric-v1.json)。[体积与容量实测](../docs/technology-selection.md#体积与容量实测)仅覆盖裁剪运行时与模拟数据，整机[性能预算](../docs/technology-selection.md#性能预算)待验证。
-- **规划**　绑定与授权、指标处理、其他业务包、两端 Agent 和页面尚未实现。名称按[仓库布局](../docs/architecture.md#仓库布局)解释。用当前检出的文件核对，发现差异以实际文件为准并指出索引过期。
+- **设计与样例**　[产品需求](../docs/requirements.md)、[架构](../docs/architecture.md)、[技术选型](../docs/technology-selection.md)、[契约](../contracts/README.md)和 [CPU 样例](../contracts/examples/metric-v1.json)。[体积与容量实测](../docs/technology-selection.md#体积与容量实测)覆盖运行库、裁剪运行时与模拟数据，整机[性能预算](../docs/technology-selection.md#性能预算)待验证。
+- **规划**　指标处理、其他业务包、两端 Agent 和页面尚未实现。名称按[仓库布局](../docs/architecture.md#仓库布局)解释。用当前检出的文件核对，发现差异以实际文件为准并指出索引过期。
 
 ## 选取上下文
 
@@ -22,7 +23,9 @@ git grep -n -F E02 -- knowledge/README.md docs/requirements.md
 
 | 任务关键词 | 责任模块与入口 | 最小阅读范围 | 联动检查与易错点 | 验收依据 |
 |---|---|---|---|---|
-| 绑定、暂停、撤销 | `center.device` | [接入](../docs/requirements.md#31-首次接入) · [身份](../contracts/README.md#身份与会话) | 撤销同时影响现有会话、上报和新任务。核对设备重绑。 | [D01、D04](../docs/requirements.md#91-m1a--设备和数据) |
+| 绑定、暂停、撤销 | [注册表](../center/src/main/java/io/github/llyyyq/nodesight/center/device/DeviceRegistry.java) · [存储](../center/src/main/java/io/github/llyyyq/nodesight/center/device/DeviceStore.java) · [测试](../center/src/test/java/io/github/llyyyq/nodesight/center/device/DeviceRegistryTest.java) | [接入](../docs/requirements.md#31-首次接入) · [身份](../contracts/README.md#身份与会话) | 绑定码只能消费一次，重绑换身份。撤销清除凭证与活动会话。 | [D01、D04](../docs/requirements.md#91-m1a--设备和数据) |
+| HTTPS、WSS、认证、限流 | [服务](../center/src/main/java/io/github/llyyyq/nodesight/center/transport/DeviceServer.java) · [路由](../center/src/main/java/io/github/llyyyq/nodesight/center/transport/DeviceRoutes.java) · [网络测试](../center/src/test/java/io/github/llyyyq/nodesight/center/transport/DeviceServerTest.java) | [设备接入 v1](../contracts/README.md#设备接入-v1) · [联调](../center/src/test/java/io/github/llyyyq/nodesight/center/transport/DeviceAccessIntegrationTest.java) | 预检不切换会话。升级后复核，拒绝串号和旧回调。 | [D01、D03、D04](../docs/requirements.md#91-m1a--设备和数据) |
+| 本机命令、目录锁、重启恢复 | [启动](../center/src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java) · [命令](../center/src/main/java/io/github/llyyyq/nodesight/center/OwnerConsole.java) · [控制台测试](../center/src/test/java/io/github/llyyyq/nodesight/center/OwnerConsoleTest.java) · [恢复测试](../center/src/test/java/io/github/llyyyq/nodesight/center/device/DeviceRecoveryTest.java) | [本机启动](../center/README.md#启动本机中心) · [恢复期](../docs/architecture.md#中心重启后如何重新确认) | 核对同目录拒启、权限与最后心跳，重启后旧会话不复活。 | [D04、D05](../docs/requirements.md#91-m1a--设备和数据) |
 | 心跳超时、断线、旧会话 | [中心会话](../center/src/main/java/io/github/llyyyq/nodesight/center/device/) · [交互测试](../center/src/test/java/io/github/llyyyq/nodesight/center/device/DeviceSessionsTest.java) · [边界测试](../center/src/test/java/io/github/llyyyq/nodesight/center/device/HeartbeatTest.java) | [状态](../docs/requirements.md#32-打开总览能区分谁失去了联系) · [会话](../docs/architecture.md#设备与会话) | 旧连接的回调不能断开新连接或延长有效期。心跳与指标新鲜度分开判断。 | [D02、D03](../docs/requirements.md#91-m1a--设备和数据) |
 | 指标、去重、缺样、积压 | `center.telemetry`、`agent/core` | [口径](../docs/requirements.md#41-从主机曲线看到故障发生时的状态) · [去重键](../contracts/README.md#指标样本) | 改字段时同步核对[样例](../contracts/examples/metric-v1.json)、生产方、存储、实时查询和告警消费。 | [D03、D06](../docs/requirements.md#91-m1a--设备和数据) |
 | 中心延迟、JVM、自监控 | `center.health`、`web/console` | [健康页](../docs/requirements.md#32-打开总览能区分谁失去了联系) · [观测对象](../docs/architecture.md#指标与告警) | 区分中心积压与设备故障。用户业务 JVM 属于后续阶段。 | [D05](../docs/requirements.md#91-m1a--设备和数据) |
@@ -36,7 +39,10 @@ git grep -n -F E02 -- knowledge/README.md docs/requirements.md
 
 ## 验证入口
 
+下列命令供实现者自测和 `code-review` 独立复跑使用。主理按[工程分工](../CONTRIBUTING.md#工程分工与审查)核对候选提交、验证结果与未覆盖范围。
+
 - **Java 工程**　用 JDK 21 从根目录运行 `.\mvnw.cmd clean verify`（Windows 上的 PowerShell 7）或 `./mvnw clean verify`（Linux、macOS）。[入口测试](../center/src/test/java/io/github/llyyyq/nodesight/center/NodeSightCenterTest.java)覆盖命令行输出和返回值。JAR 版本和进程退出码单独按[构建说明](../center/README.md#构建与运行)核对。
+- **接入与认证**　按[中心验证说明](../center/README.md#开发与验证)单跑联调，或运行 `.\mvnw.cmd -pl center "-Dtest=DeviceRegistryTest,DeviceRecoveryTest,OwnerConsoleTest,DeviceServerTest,DeviceAccessIntegrationTest,NodeSightCenterTest" test`。本机测试不覆盖两端采集、页面或公网部署。
 - **会话试点**　按[分场景命令](../center/README.md#心跳与会话隔离)单独复现旧连接断开、迟到心跳和 30 秒边界。仅跑命令行入口测试无法验证会话逻辑。
 - **业务逻辑**　查表中编号，按[测试约定](../docs/coding-standards.md#测试与审查)选择边界输入。编号是验收场景。只有找到并执行模块测试后，才能报告相应测试结果。
 - **文档与索引**　检查工具源码在 [tools/check-docs.mjs](../tools/check-docs.mjs)。仓库根目录执行 `node tools/check-docs.mjs`。检查某条导航为何报错时，先看 Git 收录的路径大小写、目标标题和用例所属小节。
