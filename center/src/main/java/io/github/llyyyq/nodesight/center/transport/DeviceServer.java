@@ -29,6 +29,7 @@ public final class DeviceServer implements AutoCloseable {
         tls.setKeyStorePassword(password);
         var app = Javalin.create(config -> {
             config.startup.showJavalinBanner = false;
+            config.startup.startupWatcherEnabled = false;
             config.jetty.addConnector((server, http) -> {
                 http.addCustomizer(new SecureRequestCustomizer());
                 var connector = new ServerConnector(server, tls, new HttpConnectionFactory(http));
