@@ -1,0 +1,136 @@
+package io.github.llyyyq.nodesight.center;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.PrintStream;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.regex.Pattern;
+
+import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.*;
+
+class OwnerConsoleTest {
+    @TempDir
+    Path directory;
+
+    private DeviceRegistry open() {
+        return DeviceRegistry.open(directory.resolve("owner.db"));
+    }
+
+    private String commands(DeviceRegistry registry, String input) {
+        var output = new ByteArrayOutputStream();
+        try (var out = new PrintStream(output, true, UTF_8)) {
+            assertEquals(0, OwnerConsole.run(registry, new ByteArrayInputStream(input.getBytes(UTF_8)), out));
+        }
+        return output.toString(UTF_8);
+    }
+
+    @Test
+    void d01IssueDisplaysOneUsableCodeAndQuitStopsReading() {
+        try (var registry = open()) {
+            var output = commands(registry, "issue 开发 机 01\r\nhelp\nquit\nissue ignored\n");
+            var issued = Pattern.compile("(?m)^issued id=([a-f0-9-]{36}) code=([A-Za-z0-9_-]{22}) expiresAt=\\S+$")
+                    .matcher(output);
+            assertTrue(issued.find());
+            var code = issued.group(2);
+            assertFalse(issued.find());
+            assertEquals(output.indexOf(code), output.lastIndexOf(code));
+            var registration = registry.bind(code, "linux", List.of("cpu")).orElseThrow();
+            assertEquals("开发 机 01", registry.devices().getFirst().alias());
+            var listing = commands(registry, "list");
+            assertTrue(listing.contains(registration.deviceId()));
+            assertTrue(listing.contains("开发 机 01"));
+            assertTrue(listing.contains("linux"));
+            assertTrue(listing.contains("cpu"));
+            assertFalse(listing.contains(code));
+            assertFalse(listing.contains(registration.credential()));
+        }
+    }
+
+    @Test
+    void d01CancelUsesInvitationIdAndEofExits() {
+        try (var registry = open()) {
+            var ticket = registry.issue("one");
+            var output = commands(registry, "cancel " + ticket.id() + "\nlist\n");
+            assertTrue(output.contains("ok cancel"));
+            assertFalse(output.contains(ticket.code()));
+            assertTrue(registry.bind(ticket.code(), "windows", List.of()).isEmpty());
+        }
+    }
+
+    @Test
+    void d04OwnerCommandsChangeOnlyTheSelectedDevice() {
+        try (var registry = open()) {
+            var first = registry.bind(registry.issue("same").code(), "windows", List.of()).orElseThrow();
+            var other = registry.bind(registry.issue("same").code(), "linux", List.of()).orElseThrow();
+            var id = first.deviceId();
+            var output = commands(registry, "rename " + id + " 办公 电脑\npause " + id + "\nlist\nresume " + id
+                    + "\nlist\nrevoke " + id + "\nlist\nresume " + id + "\n");
+            assertTrue(output.contains("办公 电脑"));
+            for (var state : List.of("PAUSED", "ACTIVE", "REVOKED")) {
+                assertTrue(output.lines().anyMatch(line -> line.contains(id) && line.contains("state=" + state)));
+            }
+            assertTrue(output.contains("unchanged resume"));
+            assertFalse(registry.accepts(id, first.credential()));
+            assertTrue(registry.accepts(other.deviceId(), other.credential()));
+            assertFalse(output.contains(first.credential()));
+            assertFalse(output.contains(other.credential()));
+        }
+    }
+
+    @Test
+    void malformedCommandsNeverEchoArgumentsOrPerformActions() {
+        try (var registry = open()) {
+            var ticket = registry.issue("one");
+            var device = registry.bind(ticket.code(), "linux", List.of()).orElseThrow();
+            var invalid = List.of("issue  ", "issue a\tb", "issue a\033b", "issue \u202eb", "issue a\u2028b",
+                    "issue C:\\private", "issue --credential " + device.credential(), "rename " + device.deviceId(),
+                    "revoke " + device.deviceId() + " extra", "quit extra", "list extra", "cancel " + ticket.code(),
+                    "issue " + ticket.code(), "rename " + device.deviceId() + " " + device.credential(),
+                    "unknown " + device.credential());
+            var output = commands(registry, String.join("\n", invalid) + "\nhelp\n");
+            assertEquals(invalid.size(), output.lines().filter(line -> line.startsWith("error")).count());
+            assertTrue(output.contains("issue"));
+            assertTrue(output.contains("quit"));
+            assertFalse(output.contains(device.credential()));
+            assertFalse(output.contains(ticket.code()));
+            assertFalse(output.contains("private"));
+            assertTrue(registry.accepts(device.deviceId(), device.credential()));
+            assertEquals("one", registry.devices().getFirst().alias());
+            for (String unsafe : List.of(ticket.code(), device.credential(), directory.toString())) {
+                assertTrue(registry.rename(device.deviceId(), unsafe));
+                var listing = commands(registry, "list");
+                assertFalse(listing.contains(unsafe));
+                assertTrue(listing.contains("alias=<hidden>"));
+            }
+        }
+    }
+
+    @Test
+    void storageAndInputFailuresDoNotExposeDetails() {
+        try (var registry = open()) {
+            registry.close();
+            var output = commands(registry, "list\n");
+            assertTrue(output.startsWith("error"));
+            assertFalse(output.contains(directory.toString()));
+            var failing = new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    throw new IOException("sensitive detail");
+                }
+            };
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new PrintStream(bytes, true, UTF_8)) {
+                assertEquals(1, OwnerConsole.run(registry, failing, out));
+            }
+            assertFalse(bytes.toString(UTF_8).contains("sensitive"));
+        }
+    }
+}
