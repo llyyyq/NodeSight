@@ -1,0 +1,400 @@
+package io.github.llyyyq.nodesight.center.transport;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.llyyyq.nodesight.center.device.DeviceAccess;
+import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.net.http.WebSocketHandshakeException;
+import java.nio.ByteBuffer;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.stream.IntStream;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+class DeviceServerTest {
+    private static final String BODY = """
+            {"platform":"linux","capabilities":["cpu"]}
+            """;
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static TestCertificate certificate;
+    private final FakeAccess access = new FakeAccess();
+    private DeviceServer server;
+    private HttpClient client;
+    private String address;
+
+    @BeforeAll
+    static void generate(@TempDir Path directory) throws Exception {
+        certificate = TestCertificate.create(directory);
+    }
+
+    @BeforeEach
+    void start() {
+        server = DeviceServer.start(access, certificate.keyStore(), certificate.password(), 0);
+        client = certificate.client();
+        address = "127.0.0.1:" + server.port();
+    }
+
+    @AfterEach
+    void stop() {
+        server.close();
+        client.shutdownNow();
+    }
+
+    @Test
+    void d01BindsOnceOverHttps() throws Exception {
+        var response = bind(BODY);
+        assertEquals(201, response.statusCode());
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+        assertEquals(JSON.readTree("""
+                {"deviceId":"device","credential":"test-token"}
+                """), JSON.readTree(response.body()));
+        assertEquals("linux", access.platform);
+        assertEquals(List.of("cpu"), access.capabilities);
+        assertEquals(401, bind(BODY).statusCode());
+    }
+
+    private HttpResponse<String> bind(String body) throws Exception {
+        return post(body, "application/json", request -> request.header("Authorization", "Bearer test-code"));
+    }
+
+    private HttpResponse<String> post(String body, String type, Consumer<HttpRequest.Builder> headers)
+            throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("https://" + address + "/api/v1/devices/bind"))
+                .timeout(Duration.ofSeconds(5)).header("Content-Type", type)
+                .POST(HttpRequest.BodyPublishers.ofString(body));
+        headers.accept(request);
+        return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    void d01InvalidPayloadNeverConsumesCode() throws Exception {
+        for (String body : List.of("{}", BODY + "{}", BODY.replace("linux", "mac"),
+                BODY.replace("linux", "linux\",\"platform\":\"windows"),
+                BODY.replace("cpu", "0cpu"), BODY.replace("cpu", "CPU"), BODY.replace("cpu", "a中"),
+                BODY.replace("cpu", "a".repeat(33)), BODY.replace("cpu", "cpu\",\"cpu"),
+                BODY.replace("\"cpu\"", "1"), BODY.replace("[\"cpu\"]", "null"),
+                BODY.replace("}", ",\"extra\":true}"),
+                BODY.replace("cpu", String.join("\",\"", IntStream.range(0, 17)
+                        .mapToObj(i -> "a" + i).toList())))) {
+            assertEquals(400, bind(body).statusCode(), body);
+        }
+        assertEquals(413, bind(" ".repeat(8192) + BODY).statusCode());
+        assertEquals(415, post(BODY, "text/plain", b -> b.header("Authorization", "Bearer test-code")).statusCode());
+        assertEquals(401, post(BODY, "application/json", b -> b.header("Authorization", "Bearer test-code")
+                .header("Authorization", "Bearer test-code")).statusCode());
+        assertNull(access.platform);
+        assertEquals(201, bind("{\"platform\":\"windows\",\"capabilities\":[]}").statusCode());
+    }
+
+    @Test
+    void d01RejectsPlainHttpAndWrongHostname() {
+        for (String base : List.of("http://" + address, "https://localhost:" + server.port())) {
+            var request = HttpRequest.newBuilder(URI.create(base + "/api/v1/devices/bind"))
+                    .timeout(Duration.ofSeconds(5)).POST(HttpRequest.BodyPublishers.ofString(BODY)).build();
+            assertThrows(IOException.class, () -> client.send(request, HttpResponse.BodyHandlers.discarding()));
+        }
+    }
+
+    @Test
+    void d01ThrottlesRepeatedInvalidCodes() throws Exception {
+        for (int i = 0; i < 31; i++) {
+            var response = post(BODY, "application/json", b -> b.header("Authorization", "Bearer invalid-code"));
+            assertFalse(response.body().contains("invalid-code"));
+            if (response.statusCode() == 429) {
+                return;
+            }
+            assertEquals(401, response.statusCode());
+        }
+        fail("Binding was not rate limited");
+    }
+
+    @Test
+    void d04RejectsAmbiguousOrUntrustedUpgradeBeforeAuthentication() {
+        reject("?token=invalid", b -> {});
+        reject("", b -> b.header("Origin", "https://example.org"));
+        reject("", b -> b.header("Authorization", "Bearer test-token"));
+        reject("", b -> b.header("X-Device-Id", "device"));
+        assertEquals(0, access.checks);
+        var error = assertThrows(ExecutionException.class, () -> client.newWebSocketBuilder()
+                .header("Authorization", "Bearer bad-token").header("X-Device-Id", "device")
+                .buildAsync(endpoint(""), new Peer()).get(5, TimeUnit.SECONDS));
+        assertEquals(401, assertInstanceOf(WebSocketHandshakeException.class, error.getCause())
+                .getResponse().statusCode());
+        assertEquals(1, access.checks);
+        assertNull(access.current);
+    }
+
+    @Test
+    void d04DeniesCredentialRevokedDuringHandshake() throws Exception {
+        access.denyConnect = true;
+        var peer = open();
+        peer.expectClosed();
+        assertEquals(1, access.checks);
+        assertNull(access.current);
+    }
+
+    @Test
+    void d03ReplacementHasItsOwnCloseCallbackAndHandle() throws Exception {
+        var first = connected();
+        var original = access.current;
+        Runnable closeFirst = access.close;
+        var second = connected();
+        closeFirst.run();
+        first.expectClosed();
+        assertSame(original, access.disconnected.poll(5, TimeUnit.SECONDS));
+        second.send(heartbeat(access.current));
+        assertEquals("ACTIVE", second.read().path("state").asText());
+        assertSame(access.current, access.beats.poll());
+    }
+
+    @Test
+    void d03StaleHeartbeatClosesOnlyOriginalSocket() throws Exception {
+        var first = connected();
+        var original = access.current;
+        var second = connected();
+        first.send(heartbeat(original));
+        first.expectClosed();
+        assertSame(original, access.beats.poll());
+        second.send(heartbeat(access.current));
+        assertEquals("heartbeatAck", second.read().path("type").asText());
+    }
+
+    @Test
+    void d04PausedDeviceRetainsHeartbeatUntilRevocation() throws Exception {
+        var peer = connected();
+        access.state = DeviceAccess.State.PAUSED;
+        peer.send(heartbeat(access.current));
+        assertEquals(JSON.readTree("{\"type\":\"heartbeatAck\",\"state\":\"PAUSED\"}"), peer.read());
+        access.state = DeviceAccess.State.REVOKED;
+        peer.send(heartbeat(access.current));
+        peer.expectClosed();
+    }
+
+    @Test
+    void d03RejectsInvalidMessagesBeforeHeartbeat() throws Exception {
+        for (String value : List.of("other", "session", "extra", "duplicate", "type", "binary", "oversized")) {
+            var peer = connected();
+            String valid = heartbeat(access.current);
+            switch (value) {
+                case "binary" -> peer.socket.sendBinary(ByteBuffer.wrap(new byte[]{1}), true).join();
+                case "oversized" -> peer.send(" ".repeat(8192) + valid);
+                case "other" -> peer.send(valid.replace("\"device\"", "\"other\""));
+                case "session" -> peer.send(valid.replace(access.current.sessionId().toString(), "wrong"));
+                case "extra" -> peer.send(valid.replace("}", ",\"extra\":1}"));
+                case "duplicate" -> peer.send(valid.replace("}", ",\"type\":\"heartbeat\"}"));
+                case "type" -> peer.send(valid.replace("heartbeat", "metrics"));
+            }
+            peer.expectClosed();
+            assertTrue(access.beats.isEmpty());
+        }
+    }
+
+    private String heartbeat(Session session) {
+        return """
+                {"type":"heartbeat","deviceId":"device","sessionId":"%s"}
+                """.formatted(session.sessionId());
+    }
+
+    private URI endpoint(String query) {
+        return URI.create("wss://" + address + "/api/v1/devices/session" + query);
+    }
+
+    private WebSocket.Builder authenticated() {
+        return client.newWebSocketBuilder().header("Authorization", "Bearer test-token")
+                .header("X-Device-Id", "device");
+    }
+
+    private void reject(String query, Consumer<WebSocket.Builder> change) {
+        var builder = authenticated();
+        change.accept(builder);
+        var error = assertThrows(ExecutionException.class,
+                () -> builder.buildAsync(endpoint(query), new Peer()).get(5, TimeUnit.SECONDS));
+        int status = assertInstanceOf(WebSocketHandshakeException.class, error.getCause()).getResponse().statusCode();
+        assertTrue(status >= 400 && status < 500);
+    }
+
+    private Peer open() throws Exception {
+        var peer = new Peer();
+        peer.socket = authenticated().buildAsync(endpoint(""), peer).get(5, TimeUnit.SECONDS);
+        return peer;
+    }
+
+    private Peer connected() throws Exception {
+        var peer = open();
+        var message = peer.read();
+        assertEquals("connected", message.path("type").asText());
+        assertEquals("device", message.path("deviceId").asText());
+        assertEquals(access.current.sessionId().toString(), message.path("sessionId").asText());
+        return peer;
+    }
+
+    private static final class Peer implements WebSocket.Listener {
+        private WebSocket socket;
+        private final BlockingQueue<String> events = new LinkedBlockingQueue<>();
+        private final StringBuilder text = new StringBuilder();
+
+        @Override
+        public CompletableFuture<?> onText(WebSocket ws, CharSequence data, boolean last) {
+            text.append(data);
+            if (last) {
+                events.add(text.toString());
+                text.setLength(0);
+            }
+            ws.request(1);
+            return null;
+        }
+
+        @Override
+        public CompletableFuture<?> onClose(WebSocket ws, int statusCode, String reason) {
+            events.add("closed");
+            return null;
+        }
+
+        void send(String message) {
+            socket.sendText(message, true).orTimeout(5, TimeUnit.SECONDS).join();
+        }
+
+        JsonNode read() throws Exception {
+            String message = events.poll(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            return JSON.readTree(message);
+        }
+
+        void expectClosed() throws Exception {
+            assertEquals("closed", events.poll(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void d01AcceptsMaximumCapabilityCountAndLength() throws Exception {
+        var names = IntStream.range(0, 16)
+                .mapToObj(i -> "x._-" + "a".repeat(26) + "%02d".formatted(i)).toList();
+        String body = JSON.writeValueAsString(Map.of("platform", "windows", "capabilities", names));
+        assertEquals(201, post(body, "application/json; charset=UTF-8",
+                b -> b.header("authorization", "Bearer test-code")).statusCode());
+        assertEquals(names, access.capabilities);
+    }
+
+    @Test
+    void d04UpgradeLimitDoesNotBlockBinding() throws Exception {
+        for (int i = 0; i < 31; i++) {
+            var error = assertThrows(ExecutionException.class, () -> client.newWebSocketBuilder()
+                    .header("Authorization", "Bearer bad-token").header("X-Device-Id", "device")
+                    .buildAsync(endpoint(""), new Peer()).get(5, TimeUnit.SECONDS));
+            int status = assertInstanceOf(WebSocketHandshakeException.class, error.getCause())
+                    .getResponse().statusCode();
+            assertEquals(i < 30 ? 401 : 429, status);
+        }
+        assertEquals(30, access.checks);
+        assertEquals(201, bind(BODY).statusCode());
+    }
+
+    @Test
+    void d03FragmentedOversizedMessageCannotReachAccess() throws Exception {
+        var peer = connected();
+        peer.socket.sendText(" ".repeat(3000), false).get(5, TimeUnit.SECONDS);
+        peer.send(" ".repeat(2000) + heartbeat(access.current));
+        peer.expectClosed();
+        assertTrue(access.beats.isEmpty());
+        assertSame(access.current, access.disconnected.poll(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void d04AccessFailureDoesNotEchoCredentials() throws Exception {
+        access.fail = true;
+        var response = bind(BODY);
+        assertEquals(500, response.statusCode());
+        assertFalse(response.body().contains("test-code"));
+        var error = assertThrows(ExecutionException.class, () -> authenticated()
+                .buildAsync(endpoint(""), new Peer()).get(5, TimeUnit.SECONDS));
+        assertEquals(500, assertInstanceOf(WebSocketHandshakeException.class, error.getCause())
+                .getResponse().statusCode());
+    }
+
+    private static final class FakeAccess implements DeviceAccess {
+        volatile String platform;
+        volatile List<String> capabilities;
+        volatile State state = State.ACTIVE;
+        volatile Session current;
+        volatile Runnable close;
+        volatile boolean fail;
+        volatile boolean denyConnect;
+        volatile int checks;
+        final BlockingQueue<Session> disconnected = new LinkedBlockingQueue<>();
+        final BlockingQueue<Session> beats = new LinkedBlockingQueue<>();
+
+        @Override
+        public synchronized Optional<Registration> bind(String code, String platform, List<String> capabilities) {
+            if (fail) {
+                throw new IllegalStateException(code);
+            }
+            if (!"test-code".equals(code) || this.platform != null) {
+                return Optional.empty();
+            }
+            this.platform = platform;
+            this.capabilities = capabilities;
+            return Optional.of(new Registration("device", "test-token"));
+        }
+
+        @Override
+        public boolean accepts(String id, String token) {
+            if (fail) {
+                throw new IllegalStateException(token);
+            }
+            checks++;
+            return "device".equals(id) && "test-token".equals(token);
+        }
+
+        @Override
+        public Optional<Session> connect(String id, String token, Runnable closeConnection) {
+            if (denyConnect || !"device".equals(id) || !"test-token".equals(token)) {
+                return Optional.empty();
+            }
+            close = closeConnection;
+            current = new Session(id, UUID.randomUUID());
+            return Optional.of(current);
+        }
+
+        @Override
+        public Optional<State> heartbeat(Session session) {
+            beats.add(session);
+            return session == current ? Optional.of(state) : Optional.empty();
+        }
+
+        @Override
+        public void disconnect(Session session) {
+            disconnected.add(session);
+        }
+    }
+}
