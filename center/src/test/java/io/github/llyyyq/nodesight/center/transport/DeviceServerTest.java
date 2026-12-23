@@ -1,6 +1,5 @@
 package io.github.llyyyq.nodesight.center.transport;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess;
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
@@ -25,7 +24,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -35,7 +33,6 @@ import java.util.stream.IntStream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -148,7 +145,7 @@ class DeviceServerTest {
         assertEquals(0, access.checks);
         var error = assertThrows(ExecutionException.class, () -> client.newWebSocketBuilder()
                 .header("Authorization", "Bearer bad-token").header("X-Device-Id", "device")
-                .buildAsync(endpoint(""), new Peer()).get(5, TimeUnit.SECONDS));
+                .buildAsync(endpoint(""), new WebSocketPeer()).get(5, TimeUnit.SECONDS));
         assertEquals(401, assertInstanceOf(WebSocketHandshakeException.class, error.getCause())
                 .getResponse().statusCode());
         assertEquals(1, access.checks);
@@ -239,61 +236,24 @@ class DeviceServerTest {
         var builder = authenticated();
         change.accept(builder);
         var error = assertThrows(ExecutionException.class,
-                () -> builder.buildAsync(endpoint(query), new Peer()).get(5, TimeUnit.SECONDS));
+                () -> builder.buildAsync(endpoint(query), new WebSocketPeer()).get(5, TimeUnit.SECONDS));
         int status = assertInstanceOf(WebSocketHandshakeException.class, error.getCause()).getResponse().statusCode();
         assertTrue(status >= 400 && status < 500);
     }
 
-    private Peer open() throws Exception {
-        var peer = new Peer();
+    private WebSocketPeer open() throws Exception {
+        var peer = new WebSocketPeer();
         peer.socket = authenticated().buildAsync(endpoint(""), peer).get(5, TimeUnit.SECONDS);
         return peer;
     }
 
-    private Peer connected() throws Exception {
+    private WebSocketPeer connected() throws Exception {
         var peer = open();
         var message = peer.read();
         assertEquals("connected", message.path("type").asText());
         assertEquals("device", message.path("deviceId").asText());
         assertEquals(access.current.sessionId().toString(), message.path("sessionId").asText());
         return peer;
-    }
-
-    private static final class Peer implements WebSocket.Listener {
-        private WebSocket socket;
-        private final BlockingQueue<String> events = new LinkedBlockingQueue<>();
-        private final StringBuilder text = new StringBuilder();
-
-        @Override
-        public CompletableFuture<?> onText(WebSocket ws, CharSequence data, boolean last) {
-            text.append(data);
-            if (last) {
-                events.add(text.toString());
-                text.setLength(0);
-            }
-            ws.request(1);
-            return null;
-        }
-
-        @Override
-        public CompletableFuture<?> onClose(WebSocket ws, int statusCode, String reason) {
-            events.add("closed");
-            return null;
-        }
-
-        void send(String message) {
-            socket.sendText(message, true).orTimeout(5, TimeUnit.SECONDS).join();
-        }
-
-        JsonNode read() throws Exception {
-            String message = events.poll(5, TimeUnit.SECONDS);
-            assertNotNull(message);
-            return JSON.readTree(message);
-        }
-
-        void expectClosed() throws Exception {
-            assertEquals("closed", events.poll(5, TimeUnit.SECONDS));
-        }
     }
 
     @Test
@@ -311,7 +271,7 @@ class DeviceServerTest {
         for (int i = 0; i < 31; i++) {
             var error = assertThrows(ExecutionException.class, () -> client.newWebSocketBuilder()
                     .header("Authorization", "Bearer bad-token").header("X-Device-Id", "device")
-                    .buildAsync(endpoint(""), new Peer()).get(5, TimeUnit.SECONDS));
+                    .buildAsync(endpoint(""), new WebSocketPeer()).get(5, TimeUnit.SECONDS));
             int status = assertInstanceOf(WebSocketHandshakeException.class, error.getCause())
                     .getResponse().statusCode();
             assertEquals(i < 30 ? 401 : 429, status);
@@ -337,7 +297,7 @@ class DeviceServerTest {
         assertEquals(500, response.statusCode());
         assertFalse(response.body().contains("test-code"));
         var error = assertThrows(ExecutionException.class, () -> authenticated()
-                .buildAsync(endpoint(""), new Peer()).get(5, TimeUnit.SECONDS));
+                .buildAsync(endpoint(""), new WebSocketPeer()).get(5, TimeUnit.SECONDS));
         assertEquals(500, assertInstanceOf(WebSocketHandshakeException.class, error.getCause())
                 .getResponse().statusCode());
     }
