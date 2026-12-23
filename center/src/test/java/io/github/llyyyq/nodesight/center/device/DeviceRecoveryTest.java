@@ -54,6 +54,49 @@ class DeviceRecoveryTest {
     }
 
     @Test
+    void d02QueuedHeartbeatUsesIngressTimeForExpiryDisplayAndFirstCommit() {
+        try (var registry = open()) {
+            var session = connect(registry, bind(registry));
+            var receivedAt = clock.instant();
+            long receivedNanos = nanos.get();
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            assertEquals(ACTIVE, registry.heartbeat(session, receivedAt, receivedNanos).orElseThrow());
+            Instant persisted;
+            try (var observer = open()) {
+                persisted = observer.devices().getFirst().lastHeartbeatAt();
+            }
+            nanos.set(receivedNanos + TimeUnit.MILLISECONDS.toNanos(29_999));
+            assertEquals(ONLINE, registry.devices().getFirst().heartbeatStatus());
+            nanos.set(receivedNanos + TimeUnit.SECONDS.toNanos(30));
+            var device = registry.devices().getFirst();
+            assertAll(
+                    () -> assertEquals(receivedAt, persisted),
+                    () -> assertEquals(receivedAt, device.lastHeartbeatAt()),
+                    () -> assertEquals(REPORT_TIMEOUT, device.heartbeatStatus()));
+        }
+    }
+
+    @Test
+    void d03QueuedHeartbeatsCannotReviveReplacedOrRevokedSessions() {
+        try (var registry = open()) {
+            var device = bind(registry);
+            var old = connect(registry, device);
+            var receivedAt = clock.instant();
+            long receivedNanos = nanos.get();
+            var current = connect(registry, device);
+            assertTrue(registry.heartbeat(old, receivedAt, receivedNanos).isEmpty());
+            assertNull(registry.devices().getFirst().lastHeartbeatAt());
+            nanos.incrementAndGet();
+            assertTrue(registry.heartbeat(current, clock.instant(), nanos.get()).isPresent());
+            assertTrue(registry.heartbeat(current, receivedAt, receivedNanos).isEmpty());
+            assertEquals(clock.instant(), registry.devices().getFirst().lastHeartbeatAt());
+            assertTrue(registry.revoke(device.deviceId()));
+            assertTrue(registry.heartbeat(current, clock.instant(), nanos.get()).isEmpty());
+            assertNull(registry.devices().getFirst().lastHeartbeatAt());
+        }
+    }
+
+    @Test
     void d02RestartUsesFreshMonotonicWindowAndNeverRevivesOldSession() {
         DeviceAccess.Registration device;
         DeviceSessions.Session old;

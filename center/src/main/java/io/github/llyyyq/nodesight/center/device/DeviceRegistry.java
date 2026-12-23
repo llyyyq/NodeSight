@@ -42,10 +42,11 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     private static final SecureRandom RANDOM = new SecureRandom();
     private final DeviceStore store;
     private final Clock clock;
+    private final LongSupplier nanoTime;
     private final DeviceSessions sessions;
     // 管理操作由注册表串行化。心跳只锁当前连接，首次落库不会阻塞其他设备的普通心跳。
     private final ConcurrentHashMap<String, Connection> connections = new ConcurrentHashMap<>();
-    private boolean closed;
+    private volatile boolean closed;
 
     public static DeviceRegistry open(Path database) {
         return open(database, Clock.systemUTC());
@@ -61,6 +62,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
 
     private DeviceRegistry(Path database, Clock clock, LongSupplier nanoTime) {
         this.clock = Objects.requireNonNull(clock);
+        this.nanoTime = Objects.requireNonNull(nanoTime);
         store = new DeviceStore(database);
         try {
             sessions = new DeviceSessions(nanoTime, clock, store::saveHeartbeat);
@@ -88,7 +90,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     }
 
     @Override
-    public synchronized Optional<Registration> bind(String code, String platform, List<String> capabilities) {
+    public Optional<Registration> bind(String code, String platform, List<String> capabilities) {
         if (code == null || code.length() != 22 || !("windows".equals(platform) || "linux".equals(platform))
                 || capabilities == null || capabilities.size() > 16) {
             return Optional.empty();
@@ -100,9 +102,15 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
             }
         }
         var device = new Registration(UUID.randomUUID().toString(), token(32));
-        boolean bound = store.bind(digest(code), device.deviceId(), digest(device.credential()),
-                platform, String.join(",", seen), clock);
-        return bound ? Optional.of(device) : Optional.empty();
+        // 绑定与关闭共用写连接的锁，不持有认证、换代和断开使用的注册表锁。
+        synchronized (store) {
+            if (closed) {
+                return Optional.empty();
+            }
+            boolean bound = store.bind(digest(code), device.deviceId(), digest(device.credential()),
+                    platform, String.join(",", seen), clock);
+            return bound ? Optional.of(device) : Optional.empty();
+        }
     }
 
     public synchronized List<Device> devices() {
@@ -189,12 +197,18 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
 
     @Override
     public Optional<State> heartbeat(DeviceSessions.Session session) {
+        return heartbeat(session, clock.instant(), nanoTime.getAsLong());
+    }
+
+    /** 只接受中心在入队前采集的 UTC 时刻与同进程单调时间。 */
+    public Optional<State> heartbeat(DeviceSessions.Session session, Instant receivedAt, long receivedNanos) {
         var current = connections.get(session.deviceId());
         if (current == null) {
             return Optional.empty();
         }
         synchronized (current) {
-            if (current != connections.get(session.deviceId()) || !sessions.heartbeat(session)) {
+            if (current != connections.get(session.deviceId())
+                    || !sessions.heartbeat(session, receivedAt, receivedNanos)) {
                 return Optional.empty();
             }
             return Optional.of(current.state);
@@ -235,8 +249,10 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                         connections.remove(id);
                     }
                 });
-                try (store) {
-                    store.flush(sessions);
+                synchronized (store) {
+                    try (store) {
+                        store.flush(sessions);
+                    }
                 }
             }
         } finally {

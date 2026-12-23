@@ -266,10 +266,12 @@ class DeviceRegistryTest {
                 return START;
             }
         };
-        try (var registry = DeviceRegistry.open(database(), clock); var pool = Executors.newFixedThreadPool(2)) {
+        try (var registry = DeviceRegistry.open(database(), clock); var pool = Executors.newFixedThreadPool(4)) {
             var first = registry.bind(registry.issue("one").code(), "linux", List.of()).orElseThrow();
             var session = registry.connect(first.deviceId(), first.credential(), () -> {}).orElseThrow();
             assertTrue(registry.heartbeat(session).isPresent());
+            var other = registry.bind(registry.issue("other").code(), "linux", List.of()).orElseThrow();
+            var departing = registry.connect(other.deviceId(), other.credential(), () -> {}).orElseThrow();
             var code = registry.issue("two").code();
             var binding = pool.submit(() -> {
                 binder.set(Thread.currentThread());
@@ -279,6 +281,15 @@ class DeviceRegistryTest {
                 assertTrue(writing.await(3, TimeUnit.SECONDS));
                 var beat = pool.submit(() -> registry.heartbeat(session));
                 assertDoesNotThrow(() -> assertEquals(ACTIVE, beat.get(2, TimeUnit.SECONDS).orElseThrow()));
+                var upgrade = pool.submit(() -> registry.accepts(first.deviceId(), first.credential()));
+                var takeover = pool.submit(() -> registry.connect(first.deviceId(), first.credential(), () -> {}));
+                var detach = pool.submit(() -> registry.disconnect(departing));
+                assertAll(
+                        () -> assertTrue(assertDoesNotThrow(() -> upgrade.get(1, TimeUnit.SECONDS), "upgrade")),
+                        () -> assertTrue(assertDoesNotThrow(() -> takeover.get(1, TimeUnit.SECONDS), "takeover").isPresent()),
+                        () -> assertDoesNotThrow(() -> detach.get(1, TimeUnit.SECONDS), "disconnect"));
+                assertTrue(registry.heartbeat(departing).isEmpty());
+                assertTrue(registry.heartbeat(session).isEmpty());
             } finally {
                 release.countDown();
             }

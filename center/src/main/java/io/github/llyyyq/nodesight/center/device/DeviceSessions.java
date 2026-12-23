@@ -81,6 +81,10 @@ public final class DeviceSessions {
     }
 
     public boolean heartbeat(Session session) {
+        return heartbeat(session, clock.instant(), nanoTime.getAsLong());
+    }
+
+    boolean heartbeat(Session session, Instant receivedAt, long receivedNanos) {
         var state = devices.get(session.deviceId());
         if (state == null) {
             return false;
@@ -89,7 +93,12 @@ public final class DeviceSessions {
             if (!session.sessionId().equals(state.activeSessionId)) {
                 return false;
             }
-            var beat = new Heartbeat(session.sessionId(), clock.instant(), nanoTime.getAsLong());
+            // 同一会话的迟到任务不能覆盖更新的接收时间。
+            var last = state.lastHeartbeat;
+            if (last != null && last.sessionId().equals(session.sessionId()) && receivedNanos - last.receivedNanos() < 0) {
+                return false;
+            }
+            var beat = new Heartbeat(session.sessionId(), Objects.requireNonNull(receivedAt), receivedNanos);
             if (state.persistedAt == null) {
                 persistFirst.accept(session.deviceId(), beat.receivedAt());
                 state.persistedAt = beat.receivedAt();
