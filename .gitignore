@@ -4,6 +4,14 @@ target/
 *.hprof
 hs_err_pid*.log
 
+# 本机接入服务的密钥和设备数据
+*.p12
+*.pfx
+*.jks
+nodesight.db
+nodesight.db-*
+nodesight.lock
+
 # 本机开发环境
 .idea/
 *.iml

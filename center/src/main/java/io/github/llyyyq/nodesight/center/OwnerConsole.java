@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
@@ -23,7 +24,11 @@ final class OwnerConsole {
     private OwnerConsole() {}
 
     static int run(DeviceRegistry registry, InputStream input, PrintStream out) {
-        var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8.newDecoder()));
+        return run(registry, new InputStreamReader(input, StandardCharsets.UTF_8.newDecoder()), out);
+    }
+
+    static int run(DeviceRegistry registry, Reader input, PrintStream out) {
+        var reader = new BufferedReader(input);
         try {
             String line;
             while ((line = reader.readLine()) != null) {
