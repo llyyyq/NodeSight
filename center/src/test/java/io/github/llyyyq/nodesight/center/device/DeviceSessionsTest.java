@@ -61,8 +61,17 @@ class DeviceSessionsTest {
 
     @Test
     void d02TimesOutAtExactlyThirtySeconds() {
+        nanos.set(TimeUnit.SECONDS.toNanos(-1));
+        var a = sessions.connect("one");
+        assertTrue(sessions.heartbeat(a));
+
+        nanos.set(0);
         var b = sessions.connect("one");
+        assertEquals(new DeviceSessions.Snapshot(b.sessionId(), START.minusSeconds(1), WAITING_FOR_HEARTBEAT),
+                sessions.snapshot("one"));
         assertTrue(sessions.heartbeat(b));
+        assertEquals(new DeviceSessions.Snapshot(b.sessionId(), START, ONLINE), sessions.snapshot("one"));
+
         nanos.set(TimeUnit.MILLISECONDS.toNanos(29_999));
         assertEquals(ONLINE, sessions.snapshot("one").status());
         nanos.set(TimeUnit.SECONDS.toNanos(30));
