@@ -1,6 +1,6 @@
 # NodeSight 项目架构
 
-**面向 M1 的设计，尚无业务实现。** 用户行为和验收以[需求文档](requirements.md)为准。想从现象找代码，请用[知识地图](../knowledge/README.md)。
+**面向 M1 的设计，尚无业务实现。** 用户行为和验收以[需求文档](requirements.md)为准。AI 助手的仓库入口见 [AGENTS.md](../AGENTS.md)。
 
 ## 运行边界
 
@@ -46,7 +46,7 @@ web/
   local/         Windows 本机页
 contracts/       版本化消息约定与示例
 docs/            需求、架构与编码规范
-knowledge/       全局知识地图
+knowledge/       供 AI 学习与修改项目的任务索引
 tools/           仓库维护工具
 ```
 

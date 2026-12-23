@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 const prd = 'docs/requirements.md';
-const map = 'knowledge/README.md';
+const taskIndex = 'knowledge/README.md';
+const agentGuide = 'AGENTS.md';
+const entryLinks = new Map([['README.md', agentGuide], [agentGuide, taskIndex]]);
 const pending = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '--', '*.md'],
   { encoding: 'utf8' }).trim();
 if (pending) console.warn('Untracked Markdown not checked. Stage intended documents and rerun:\n' + pending);
@@ -61,7 +63,7 @@ for (const file of files) {
   docs.set(file, { headings, lines });
 }
 
-for (const file of [prd, map, 'README.md']) {
+for (const file of [prd, taskIndex, agentGuide, 'README.md']) {
   if (!docs.has(file)) errors.push('Missing tracked document: ' + file);
 }
 for (const [file, { lines }] of docs) {
@@ -81,7 +83,9 @@ for (const [file, { lines }] of docs) {
       const target = path ? posix.join(posix.dirname(file), path).replace(/\/$/, '') : file;
       if (!href || path.startsWith('/') || !targets.has(target)) fail('Missing path or wrong case: ' + href);
       if (anchor && !docs.get(target)?.headings.has(anchor)) fail('Unknown heading: ' + href);
-      if (file !== map || target !== prd) continue;
+      // 入口要能读到文件开头的实现状态。只指向验证小节的链接不能替代它。
+      if (!anchor && entryLinks.get(file) === target) entryLinks.delete(file);
+      if (file !== taskIndex || target !== prd) continue;
       for (const id of label.match(/[A-Z]\d{2}[a-z]?/g) ?? []) {
         if (!cases.has(id) || cases.get(id) !== anchor) fail('Unknown or misplaced case: ' + id);
         covered.add(id);
@@ -90,9 +94,10 @@ for (const [file, { lines }] of docs) {
   });
 }
 
+for (const [from, to] of entryLinks) errors.push(from + ' missing AI entry link to ' + to);
 if (!cases.size) errors.push('No PRD acceptance cases found');
 for (const id of cases.keys()) {
-  if (!covered.has(id)) errors.push(map + ' missing case: ' + id);
+  if (!covered.has(id)) errors.push(taskIndex + ' missing case: ' + id);
 }
 if (errors.length) {
   console.error(errors.join('\n'));
