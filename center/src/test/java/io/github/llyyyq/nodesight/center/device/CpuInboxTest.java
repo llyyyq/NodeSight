@@ -42,6 +42,27 @@ class CpuInboxTest {
     };
 
     @Test
+    void d05FailedObservationCannotChangeCommitOrReply() throws Exception {
+        var path = dir.resolve("observation.db");
+        var storageTime = Clock.fixed(now, ZoneOffset.UTC);
+        var unavailable = new Clock() {
+            public ZoneId getZone() { return ZoneOffset.UTC; }
+            public Clock withZone(ZoneId zone) { return this; }
+            public Instant instant() { throw new IllegalStateException(); }
+        };
+        try (var inbox = new CpuInbox(new CpuHistory(path, storageTime, p -> true), unavailable,
+                () -> { throw new IllegalStateException(); })) {
+            inbox.attach(a, true);
+            var point = point(a, 1);
+            assertEquals(ACCEPTED, inbox.offer(a, point, 0).get(3, TimeUnit.SECONDS).status());
+            assertEquals(DUPLICATE, inbox.offer(a, point, 0).get(3, TimeUnit.SECONDS).status());
+        }
+        try (var history = new CpuHistory(path, storageTime, p -> true)) {
+            assertEquals(java.util.List.of(point(a, 1)), history.history("a", Instant.EPOCH, now));
+        }
+    }
+
+    @Test
     void d03InjectedStorageClosesExactlyOnceAfterQueueCancellation() {
         var closes = new java.util.concurrent.atomic.AtomicInteger();
         MetricStore store = new MetricStore() {
@@ -83,16 +104,20 @@ class CpuInboxTest {
             assertTrue(inserting.await(3, TimeUnit.SECONDS));
             var queued = inbox.offer(a, point(a, 2), 1);
             var other = inbox.offer(b, point(b, 1), 2);
+            assertEquals(3, inbox.health().pending());
+            assertEquals(2, inbox.health().maxPending());
             var closing = executor.submit(inbox::close);
             try {
                 assertEquals(REJECTED, queued.get(3, TimeUnit.SECONDS).status());
                 assertEquals(REJECTED, other.get(3, TimeUnit.SECONDS).status());
                 assertFalse(first.isDone());
                 assertFalse(closing.isDone());
+                assertEquals(1, inbox.health().pending());
             } finally {
                 release.countDown();
             }
             closing.get(3, TimeUnit.SECONDS);
+            assertEquals(0, inbox.health().pending());
             assertEquals(ACCEPTED, first.get(3, TimeUnit.SECONDS).status());
         }
         try (var history = new CpuHistory(path, clock, p -> true)) {

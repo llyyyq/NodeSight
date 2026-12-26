@@ -88,11 +88,12 @@ final class DeviceStore implements AutoCloseable {
     void restore(DeviceSessions sessions) {
         try (var sql = reader.createStatement();
              var rows = sql.executeQuery("""
-                     SELECT id, last_heartbeat FROM devices
+                     SELECT id, last_heartbeat, state FROM devices
                      WHERE last_heartbeat IS NOT NULL AND state!='REVOKED'
                      """)) {
             while (rows.next()) {
-                sessions.restore(rows.getString(1), Instant.parse(rows.getString(2)));
+                sessions.restore(rows.getString(1), Instant.parse(rows.getString(2)),
+                        State.PAUSED.name().equals(rows.getString(3)));
             }
         } catch (SQLException failure) {
             throw storageError(failure);

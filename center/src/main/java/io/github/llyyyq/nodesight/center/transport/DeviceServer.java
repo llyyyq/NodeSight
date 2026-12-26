@@ -57,6 +57,11 @@ public final class DeviceServer implements AutoCloseable {
         }
     }
 
+    public int pendingControl() {
+        return work.bindings.getQueue().size() + work.firstBeats.getQueue().size()
+                + work.regularBeats.getQueue().size();
+    }
+
     public int port() {
         return app.port();
     }

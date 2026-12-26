@@ -131,6 +131,14 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         }
     }
 
+    public DeviceSessions.Counts sessionCounts() {
+        return sessions.counts();
+    }
+
+    public MetricHealth metricHealth() {
+        return cpu.health();
+    }
+
     public synchronized List<Device> devices() {
         return store.devices(sessions);
     }
@@ -199,6 +207,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                 if (connection != null) {
                     connection.permission = next;
                 }
+                sessions.markPaused(id, state == State.PAUSED);
             }
         }
         if (connection != null) {
@@ -265,7 +274,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
             if (previous != null) {
                 stopMetrics(previous.session);
             }
-            session = sessions.connect(deviceId);
+            session = sessions.connect(deviceId, auth.get().state() == State.PAUSED);
             connections.put(deviceId, new Connection(session, auth.get(), closeConnection, notify));
             cpu.attach(session, auth.get().state() == State.ACTIVE);
         }

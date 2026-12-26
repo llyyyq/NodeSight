@@ -4,6 +4,7 @@ import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
 import io.github.llyyyq.nodesight.center.transport.DeviceServer;
 
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -90,8 +91,9 @@ public final class NodeSightCenter {
                     return 1;
                 }
                 var console = System.console();
-                return console == null ? OwnerConsole.run(registry, System.in, out)
-                        : OwnerConsole.run(registry, console.reader(), out);
+                var input = console == null ? new InputStreamReader(System.in, StandardCharsets.UTF_8.newDecoder())
+                        : console.reader();
+                return OwnerConsole.run(registry, input, out, new CenterHealth(registry, server::pendingControl));
             }
         }
     }

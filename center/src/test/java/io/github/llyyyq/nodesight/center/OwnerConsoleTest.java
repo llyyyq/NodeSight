@@ -99,6 +99,29 @@ class OwnerConsoleTest {
     }
 
     @Test
+    void d05HealthIsReadOnlyAndDistinguishesNoSamplesFromZero() {
+        try (var registry = open()) {
+            var ticket = registry.issue("private");
+            var lines = commands(registry, "help\nhealth\nhealth\nhealth extra\n").lines().toList();
+            assertEquals(4, lines.size());
+            assertTrue(lines.getFirst().contains(" | health | "));
+            for (var line : lines.subList(1, 3)) {
+                assertTrue(line.contains("activeConnections=0 onlineDevices=0 recoveringDevices=0"));
+                assertTrue(line.contains("lastMetricCommittedAt=UNKNOWN"));
+                assertTrue(line.contains("pendingMetrics=0 pendingControl=UNKNOWN"));
+                assertTrue(line.contains("droppedMetricsTotal=0 storageErrorsTotal=0"));
+                assertTrue(line.contains("latency1mCount=0 latency1mAvgMs=UNKNOWN latency1mP95Ms=UNKNOWN latency1mMaxMs=UNKNOWN"));
+                assertTrue(line.contains("latency1mTruncated=false"));
+                assertTrue(line.contains("activeTasks=UNKNOWN"));
+                assertTrue(line.contains("dataMayBeDelayed=false delayReasons=-"));
+                assertFalse(line.contains(ticket.code()));
+            }
+            assertTrue(lines.getLast().startsWith("error"));
+            assertTrue(registry.bind(ticket.code(), "linux", List.of("cpu")).isPresent());
+        }
+    }
+
+    @Test
     void d01IssueDisplaysOneUsableCodeAndQuitStopsReading() {
         try (var registry = open()) {
             var output = commands(registry, "issue 开发 机 01\r\nhelp\nquit\nissue ignored\n");

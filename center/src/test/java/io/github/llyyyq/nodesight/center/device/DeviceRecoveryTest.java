@@ -77,6 +77,80 @@ class DeviceRecoveryTest {
     }
 
     @Test
+    void d05CountsRespectAuthorizationReplacementAndRestart() throws Exception {
+        DeviceAccess.Registration a, b;
+        try (var registry = open()) {
+            a = bind(registry);
+            b = bind(registry);
+            var original = connect(registry, a);
+            var second = connect(registry, b);
+            assertEquals(new DeviceSessions.Counts(2, 0, 0), registry.sessionCounts());
+            registry.heartbeat(original);
+            registry.heartbeat(second);
+            assertTrue(registry.pause(b.deviceId()));
+            assertEquals(new DeviceSessions.Counts(2, 1, 0), registry.sessionCounts());
+            var current = connect(registry, a);
+            registry.disconnect(original);
+            assertEquals(new DeviceSessions.Counts(2, 0, 0), registry.sessionCounts());
+            registry.heartbeat(current);
+            registry.disconnect(current);
+            assertEquals(new DeviceSessions.Counts(1, 0, 0), registry.sessionCounts());
+        }
+        try (var registry = open()) {
+            nanos.addAndGet(SECONDS.toNanos(45));
+            registry.markReady();
+            assertEquals(new DeviceSessions.Counts(0, 0, 1), registry.sessionCounts());
+            assertTrue(registry.resume(b.deviceId()));
+            assertEquals(new DeviceSessions.Counts(0, 0, 2), registry.sessionCounts());
+            nanos.addAndGet(SECONDS.toNanos(30) - 1);
+            registry.heartbeat(connect(registry, a));
+            assertEquals(new DeviceSessions.Counts(1, 1, 1), registry.sessionCounts());
+            nanos.incrementAndGet();
+            assertEquals(new DeviceSessions.Counts(1, 1, 0), registry.sessionCounts());
+            assertTrue(registry.revoke(a.deviceId()));
+            assertEquals(new DeviceSessions.Counts(0, 0, 0), registry.sessionCounts());
+        }
+    }
+
+    @Test
+    void d05CommitUtcAndLatencyUseDifferentClocksAndResetOnRestart() throws Exception {
+        String id;
+        try (var registry = open();
+             var db = DriverManager.getConnection("jdbc:sqlite:" + database());
+             var sql = db.createStatement()) {
+            var device = bind(registry);
+            id = device.deviceId();
+            var session = connect(registry, device);
+            var first = point(session, 1, 0d);
+            long received = nanos.get();
+            nanos.addAndGet(SECONDS.toNanos(2));
+            var committed = clock.instant();
+            assertEquals(DeviceAccess.MetricResult.ACCEPTED, registry.metric(session, first, received).get().status());
+            assertEquals(SECONDS.toNanos(2), registry.metricHealth().maxNanos());
+            assertEquals(committed, registry.metricHealth().committedAt());
+            nanos.addAndGet(SECONDS.toNanos(1));
+            assertEquals(DeviceAccess.MetricResult.DUPLICATE, registry.metric(session, first, nanos.get()).get().status());
+            assertEquals(DeviceAccess.MetricResult.CONFLICT,
+                    registry.metric(session, point(session, 1, 1d), nanos.get()).get().status());
+            sql.execute("CREATE TRIGGER busy BEFORE INSERT ON cpu_point BEGIN SELECT RAISE(ABORT,'failed'); END");
+            assertEquals(DeviceAccess.MetricResult.STORAGE_ERROR,
+                    registry.metric(session, point(session, 2, 1d), nanos.get()).get().status());
+            var stats = registry.metricHealth();
+            assertEquals(committed, stats.committedAt());
+            assertEquals(3, stats.count());
+            assertEquals(1, stats.errors());
+            assertTrue(stats.recentError());
+        }
+        try (var registry = open()) {
+            assertEquals(1, registry.history(id, 15).size());
+            var stats = registry.metricHealth();
+            assertNull(stats.committedAt());
+            assertEquals(0, stats.errors());
+            assertEquals(0, stats.count());
+        }
+    }
+
+    @Test
     void d02CpuOnlyCannotExtendTheLastCompleteMemoryReading() throws Exception {
         try (var registry = open()) {
             var device = bind(registry);
