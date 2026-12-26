@@ -53,7 +53,7 @@ public record Binding(String center, String certificate, String deviceId, String
     }
 
     static Binding load(Path dir) throws IOException {
-        // 当前 run 只实现 CPU 和内存，不能以授权子集连接中心。
+        // 旧入口仅支持 CPU 和内存，不能以授权子集连接中心。
         var binding = BindingStore.CURRENT.load(dir).binding();
         require(CPU_MEMORY.containsAll(binding.capabilities()));
         return binding;
@@ -63,7 +63,7 @@ public record Binding(String center, String certificate, String deviceId, String
         BindingStore.CURRENT.save(dir, this, null, null);
     }
 
-    private static final int MAX_BYTES = 64 * 1024;
+    static final int MAX_BYTES = 64 * 1024;
 
     static byte[] read(Path dir) throws IOException {
         Path file = destination(dir);
