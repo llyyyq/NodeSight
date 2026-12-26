@@ -179,7 +179,12 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     @Override
     public CompletableFuture<MetricReply> metric(DeviceSessions.Session session, CpuSample sample, long nanos) {
         var metrics = metricCapabilities(session);
-        if (!metrics.contains("cpu") || !sample.memory().equals(Memory.NONE) && !metrics.contains("memory")) {
+        var host = sample.host();
+        if (!metrics.contains("cpu")
+                || !sample.memory().equals(Memory.NONE) && !metrics.contains("memory")
+                || host.disk() != null && !metrics.contains("disk")
+                || host.network() != null && !metrics.contains("network")
+                || host.tcp() != null && !metrics.contains("tcp")) {
             return CompletableFuture.completedFuture(new MetricReply(MetricResult.REJECTED));
         }
         return cpu.offer(session, sample, nanos);

@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 import io.github.llyyyq.nodesight.center.telemetry.Memory;
+import io.github.llyyyq.nodesight.center.telemetry.HostMetrics;
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
 import io.javalin.config.RoutesConfig;
 import io.javalin.http.Context;
@@ -477,7 +478,55 @@ final class DeviceRoutes {
         return new CpuSample(session.deviceId(), session.sessionId().toString(), sequence.longValue(),
                 Instant.parse(sampled), receivedAt, value == null ? null : value.doubleValue(),
                 reason == null ? null : CpuSample.Missing.valueOf(reason.textValue()), epoch.longValue(),
-                parseMemory(metrics, reasons));
+                parseMemory(metrics, reasons), parseHost(metrics, reasons));
+    }
+
+    private static HostMetrics parseHost(JsonNode values, JsonNode reasons) {
+        for (String key : List.of("diskUsedPercent", "network", "tcp")) {
+            if (values.has(key) || reasons.has(key)) {
+                throw new IllegalArgumentException();
+            }
+        }
+        if (values.has("disk") || reasons.has("diskTotalBytes") || reasons.has("diskAvailableBytes")) {
+            throw new IllegalArgumentException();
+        }
+        Long total = bytes(values.get("diskTotalBytes"));
+        Long available = bytes(values.get("diskAvailableBytes"));
+        var diskMissing = reason(reasons.get("disk"), HostMetrics.Missing.class);
+        var disk = total == null && available == null && diskMissing == null ? null
+                : new HostMetrics.Disk(total, available, diskMissing);
+
+        var rx = rate(values, reasons, "networkRxBytesPerSec");
+        var tx = rate(values, reasons, "networkTxBytesPerSec");
+        if ((rx == null) != (tx == null)) {
+            throw new IllegalArgumentException();
+        }
+        var network = rx == null ? null : new HostMetrics.Network(rx, tx);
+
+        Long count = bytes(values.get("tcpEstablished"));
+        var tcpMissing = reason(reasons.get("tcpEstablished"), HostMetrics.Missing.class);
+        var tcp = count == null && tcpMissing == null ? null : new HostMetrics.Tcp(count, tcpMissing);
+        return new HostMetrics(disk, network, tcp);
+    }
+
+    private static HostMetrics.Rate rate(JsonNode values, JsonNode reasons, String key) {
+        var value = values.get(key);
+        if (value != null && !value.isNumber()) {
+            throw new IllegalArgumentException();
+        }
+        var missing = reason(reasons.get(key), CpuSample.Missing.class);
+        return value == null && missing == null ? null
+                : new HostMetrics.Rate(value == null ? null : value.doubleValue(), missing);
+    }
+
+    private static <T extends Enum<T>> T reason(JsonNode node, Class<T> type) {
+        if (node == null) {
+            return null;
+        }
+        if (!node.isTextual()) {
+            throw new IllegalArgumentException();
+        }
+        return Enum.valueOf(type, node.textValue());
     }
 
     private static Memory parseMemory(JsonNode metrics, JsonNode reasons) {

@@ -58,11 +58,13 @@ class MemoryIntegrationTest {
         assertEquals("metricAck", reply.path("type").asText());
         assertEquals(status, reply.path("status").asText());
         assertEquals(point.path("sequence"), reply.path("sequence"));
+        assertEquals(c.sessionId().toString(), reply.path("sessionId").asText());
+        assertEquals(4, reply.size());
     }
 
     @Test
     void d01WelcomeOnlyAdvertisesBoundImplementedCapabilities() throws Exception {
-        try (var c = open("cpu", "memory", "disk")) {
+        try (var c = open("cpu", "memory", "future")) {
             assertEquals("[\"cpu\",\"memory\"]", c.metricCapabilities().toString());
         }
     }
@@ -86,7 +88,7 @@ class MemoryIntegrationTest {
             assertTrue(registry.history(c.deviceId(), 15).isEmpty());
             assertTrue(ConsoleProbe.query(registry, c.deviceId()).contains("memoryStatus=NOT_ENABLED"));
         }
-        try (var c = open("disk")) {
+        try (var c = open("future")) {
             assertEquals("[]", c.metricCapabilities().toString());
             var point = metric(c);
             point.withObject("/metrics").remove("cpuPercent");
@@ -212,6 +214,151 @@ class MemoryIntegrationTest {
             assertEquals(1, registry.history(c.deviceId(), 15).size());
             var text = ConsoleProbe.query(registry, c.deviceId());
             assertEquals(2, text.lines().filter(line -> line.contains("memoryUsedPercent=75.0 ")).count());
+        }
+    }
+
+    private static final String RX = "networkRxBytesPerSec";
+    private static final String TX = "networkTxBytesPerSec";
+
+    @Test
+    void d03FullFrameUsesOneKeyAndIgnoresUnknownExtensions() throws Exception {
+        try (var c = open("tcp", "cpu", "memory", "network", "disk", "future")) {
+            assertEquals("[\"cpu\",\"memory\",\"disk\",\"network\",\"tcp\"]", c.metricCapabilities().toString());
+            var point = metric(c, "metric-v2-full.json");
+            var values = point.withObject("/metrics");
+            values.put("future", "ignored");
+            submit(c, point, "ACCEPTED");
+            values.put("future", 1);
+            submit(c, point, "DUPLICATE");
+            values.put(TX, 0);
+            submit(c, point, "CONFLICT");
+            values.remove(RX);
+            point.put("sequence", 2).putObject("missingReasons").put(RX, "NO_INTERVAL");
+            submit(c, point, "ACCEPTED");
+            point.withObject("/missingReasons").put(RX, "UNAVAILABLE");
+            submit(c, point, "CONFLICT");
+            submit(c, metric(c).put("sequence", 3), "ACCEPTED");
+            var rows = registry.history(c.deviceId(), 15);
+            assertEquals(3, rows.size());
+            var host = rows.getFirst().host();
+            assertEquals(53687091200L, host.disk().totalBytes());
+            assertEquals(0L, host.disk().availableBytes());
+            assertEquals(0L, host.tcp().established());
+            assertEquals(0d, host.network().rx().bytesPerSec());
+            assertEquals(12.25, host.network().tx().bytesPerSec());
+            var net = rows.get(1).host().network();
+            assertEquals("NO_INTERVAL", net.rx().missing().name());
+            assertEquals(0d, net.tx().bytesPerSec());
+            assertNull(rows.getLast().host().network());
+        }
+    }
+
+    private void reject(Connection c, ObjectNode point) throws Exception {
+        var before = registry.cpu(c.deviceId());
+        c.peer().send(point.toString());
+        c.peer().expectClosed(1008);
+        assertTrue(registry.history(c.deviceId(), 15).isEmpty());
+        assertEquals(before.receivedAt(), registry.cpu(c.deviceId()).receivedAt());
+        assertNull(registry.metricHealth().committedAt());
+    }
+
+    @Test
+    void d04UnauthorizedValuesAndReasonsRejectEvenWithCpu() throws Exception {
+        for (String key : List.of("disk", RX, "tcpEstablished")) {
+            for (boolean missing : List.of(true, false)) {
+                try (var c = open("cpu", "future")) {
+                    var point = metric(c);
+                    var values = point.withObject("/metrics");
+                    if (missing) {
+                        point.putObject("missingReasons").put(key, "UNAVAILABLE");
+                    } else if (key.equals("disk")) {
+                        values.put("diskTotalBytes", 1).put("diskAvailableBytes", 0);
+                    } else {
+                        values.put(key, 0);
+                    }
+                    if (key.equals(RX)) values.put(TX, 0);
+                    reject(c, point);
+                }
+            }
+        }
+    }
+
+    @Test
+    void d01DiskAndTcpCanBeReportedIndependently() throws Exception {
+        for (var cap : List.of("disk", "tcp")) {
+            try (var c = open("cpu", cap)) {
+                var point = metric(c);
+                point.putObject("missingReasons").put(cap.equals("disk") ? "disk" : "tcpEstablished", "PERMISSION_DENIED");
+                submit(c, point, "ACCEPTED");
+                var host = registry.history(c.deviceId(), 15).getFirst().host();
+                assertEquals(cap.equals("disk"), host.disk() != null);
+                assertEquals(cap.equals("tcp"), host.tcp() != null);
+            }
+        }
+    }
+
+    @Test
+    void d04ReservedKeysCannotMasqueradeAsExtensions() throws Exception {
+        for (var container : List.of("/metrics", "/missingReasons")) {
+            var keys = new java.util.ArrayList<>(List.of("diskUsedPercent", "network", "tcp"));
+            if (container.equals("/metrics")) {
+                keys.add("disk");
+            } else {
+                keys.addAll(List.of("diskTotalBytes", "diskAvailableBytes"));
+            }
+            for (var key : keys) {
+                try (var c = open("cpu", "disk", "network", "tcp")) {
+                    var point = metric(c);
+                    point.withObject(container).put(key, "UNAVAILABLE");
+                    reject(c, point);
+                }
+            }
+        }
+    }
+
+    @Test
+    void d04InvalidFullFrameIsRejectedBeforeAnyWrite() throws Exception {
+        var device = network.bind(registry.issue("invalid").code(), List.of("cpu", "memory", "disk", "network", "tcp"));
+        for (int i = 0; i < 21; i++) {
+            try (var c = network.connect(device)) {
+                assertEquals(1, c.heartbeat("ACTIVE"));
+                var point = metric(c, "metric-v2-full.json");
+                var values = point.withObject("/metrics");
+                var reasons = point.putObject("missingReasons");
+                switch (i) {
+                    case 0 -> values.remove(RX);
+                    case 1 -> values.remove(TX);
+                    case 2 -> values.remove("diskTotalBytes");
+                    case 3 -> values.remove("diskAvailableBytes");
+                    case 4 -> values.put("diskTotalBytes", 0);
+                    case 5 -> values.put("diskAvailableBytes", 53687091201L);
+                    case 6 -> values.put("diskAvailableBytes", 1.0);
+                    case 7 -> values.put("tcpEstablished", -1);
+                    case 8 -> values.put("tcpEstablished", java.math.BigInteger.ONE.shiftLeft(63));
+                    case 9 -> values.put("tcpEstablished", "0");
+                    case 10 -> values.putNull("diskTotalBytes");
+                    case 11 -> values.putNull(TX);
+                    case 12 -> values.put(RX, -0.25);
+                    case 13 -> values.put(TX, true);
+                    case 14 -> reasons.put(RX, "NO_INTERVAL");
+                    case 15 -> reasons.put("disk", "UNAVAILABLE");
+                    case 16 -> reasons.put("tcpEstablished", "PERMISSION_DENIED");
+                    case 17 -> {
+                        values.remove("tcpEstablished");
+                        reasons.put("tcpEstablished", "NO_INTERVAL");
+                    }
+                    case 18 -> {
+                        values.remove(List.of("diskTotalBytes", "diskAvailableBytes"));
+                        reasons.put("disk", "NO_INTERVAL");
+                    }
+                    case 19 -> {
+                        values.remove(RX);
+                        reasons.putNull(RX);
+                    }
+                    case 20 -> values.remove("cpuPercent");
+                }
+                reject(c, point);
+            }
         }
     }
 }

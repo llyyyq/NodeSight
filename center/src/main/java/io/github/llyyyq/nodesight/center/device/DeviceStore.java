@@ -177,7 +177,7 @@ final class DeviceStore implements AutoCloseable {
             try (var row = sql.executeQuery()) {
                 if (row.next() && MessageDigest.isEqual(row.getBytes(2), hash)) {
                     var bound = List.of(row.getString(3).split(","));
-                    var metrics = List.of("cpu", "memory").stream().filter(bound::contains).toList();
+                    var metrics = List.of("cpu", "memory", "disk", "network", "tcp").stream().filter(bound::contains).toList();
                     return Optional.of(new Authorization(State.valueOf(row.getString(1)), metrics));
                 }
                 return Optional.empty();
