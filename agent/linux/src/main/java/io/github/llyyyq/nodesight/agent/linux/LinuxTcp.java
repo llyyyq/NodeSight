@@ -23,7 +23,14 @@ public final class LinuxTcp {
     }
 
     public static TcpSampler local() {
-        return new TcpSampler((ipv6, expired) -> {
+        return new TcpSampler(source());
+    }
+
+    static TcpSampler.Source source() {
+        return (ipv6, expired) -> {
+            if (expired.getAsBoolean()) {
+                return Missing.TIMEOUT;
+            }
             Path table = Path.of(ipv6 ? "/proc/net/tcp6" : "/proc/net/tcp");
             try (var stream = Files.newInputStream(table)) {
                 return scan(stream, ipv6, expired);
@@ -38,7 +45,7 @@ public final class LinuxTcp {
                     }
                 });
             }
-        });
+        };
     }
 
     static Family absent(Flag flag) throws IOException {

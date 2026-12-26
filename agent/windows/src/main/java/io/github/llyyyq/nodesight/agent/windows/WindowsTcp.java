@@ -29,14 +29,21 @@ public final class WindowsTcp {
     }
 
     public static TcpSampler local() {
-        return new TcpSampler((ipv6, expired) -> {
+        return new TcpSampler(source());
+    }
+
+    static TcpSampler.Source source() {
+        return (ipv6, expired) -> {
+            if (expired.getAsBoolean()) {
+                return Missing.TIMEOUT;
+            }
             if (!Platform.isWindows()) {
                 return Missing.UNSUPPORTED;
             }
             return read(ipv6, expired, (data, size) -> ipv6
                     ? IpHelper.INSTANCE.GetTcp6Table(data, size, false)
                     : IpHelper.INSTANCE.GetTcpTable(data, size, false));
-        });
+        };
     }
 
     static Family read(boolean ipv6, BooleanSupplier expired, Table table) {
