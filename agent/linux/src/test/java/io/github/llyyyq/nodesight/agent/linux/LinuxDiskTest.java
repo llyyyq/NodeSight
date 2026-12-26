@@ -57,4 +57,17 @@ class LinuxDiskTest {
         assumeTrue(sample != Missing.UNKNOWN_TARGET, "Requires an exact supported local block mount");
         assertTrue(sample instanceof Value);
     }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    @EnabledIfSystemProperty(named = "nodesight.localDiskTarget", matches = "true")
+    void persistentSystemVolume() throws IOException {
+        var target = LinuxDisk.bindSystem();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var sample = LinuxDisk.reopen(target).sample();
+            assertTrue(sample instanceof Value value && value.totalBytes() > 0
+                    && value.availableBytes() >= 0 && value.availableBytes() <= value.totalBytes(),
+                    "Persistent system volume did not yield a valid snapshot");
+        }
+    }
 }
