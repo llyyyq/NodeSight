@@ -242,4 +242,115 @@ class SamplingIsolationTest {
         assertEquals(1, work.size());
     }
 
+
+    @Test
+    void d02SlowBaselinesRetryOncePerPeriodAndRecover() throws Exception {
+        var lane = new SamplingLane(new CpuSampler(() -> {
+            if (++reads <= 2) {
+                clock.addAndGet(1_500_000_000L);
+            }
+            return new CpuSampler.Counters(1, reads, 0);
+        }), new MemorySampler(() -> new MemorySampler.Value(100, 25)), work::add);
+        var c = open(lane);
+        for (long start : new long[]{0, 5 * SECOND}) {
+            assertEquals(1_500_000_000L, c.delay(start));
+            work.remove().run();
+            assertNull(c.next(clock::get));
+            assertEquals(3_500_000_000L, c.delay(clock.get()));
+            assertNull(at(c, start + 5 * SECOND - 1));
+            assertTrue(work.isEmpty());
+            if (start == 5 * SECOND) {
+                assertEquals("heartbeat", parse(at(c, 10 * SECOND)).path("type").asText());
+                c.receive(ACTIVE, clock::get);
+            }
+            var missing = parse(at(c, start + 5 * SECOND));
+            assertEquals("UNAVAILABLE", missing.at("/missingReasons/cpuPercent").asText());
+            assertEquals(1, work.size());
+        }
+        work.remove().run();
+        assertNull(at(c, 15 * SECOND - 1));
+        assertTrue(work.isEmpty());
+        assertNull(at(c, 15 * SECOND));
+        work.remove().run();
+        assertEquals(0, parse(c.next(clock::get)).at("/metrics/cpuPercent").asDouble(-1));
+        assertEquals(4, reads);
+    }
+
+    @Test
+    void d02RuntimeFailuresAreLocalAndErrorsStillEscape() throws Exception {
+        var lane = new SamplingLane(new CpuSampler(() -> {
+            if (++reads == 2) {
+                throw new IllegalStateException("private");
+            }
+            if (reads == 4) {
+                throw new AssertionError("fatal");
+            }
+            return new CpuSampler.Counters(1, reads, 0);
+        }), new MemorySampler(() -> {
+            if (reads == 3) {
+                throw new IllegalArgumentException("private");
+            }
+            return new MemorySampler.Value(100, 25);
+        }), work::add);
+        var c = open(lane);
+        work.remove().run();
+        assertNull(at(c, 5 * SECOND));
+        work.remove().run();
+        String missing = c.next(clock::get);
+        assertFalse(missing.contains("private"));
+        assertEquals("UNAVAILABLE", parse(missing).at("/missingReasons/cpuPercent").asText());
+        assertEquals(25, parse(missing).at("/metrics/memoryAvailableBytes").asLong());
+        assertEquals("heartbeat", parse(at(c, 10 * SECOND)).path("type").asText());
+        c.receive(ACTIVE, clock::get);
+        assertNull(c.next(clock::get));
+        work.remove().run();
+        var next = parse(c.next(clock::get));
+        assertEquals("UNAVAILABLE", next.at("/missingReasons/memory").asText());
+        assertNull(at(c, 15 * SECOND));
+        assertThrows(AssertionError.class, work.remove()::run);
+        c.receive(state("ACTIVE", 3), clock::get);
+        work.remove().run();
+        assertEquals(5, reads);
+    }
+
+    @Test
+    void d03ShutdownInterruptsBlockedReadWithoutWaitingForItsMonitor() throws Exception {
+        var entered = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var worker = Channel.samplingWorker();
+        var lane = new SamplingLane(new CpuSampler(() -> {
+            entered.countDown();
+            try {
+                new CountDownLatch(1).await(3, TimeUnit.SECONDS);
+            } catch (InterruptedException expected) {
+                interrupted.countDown();
+                Thread.currentThread().interrupt();
+            }
+            return new CpuSampler.Counters(1, 1, 0);
+        }), new MemorySampler(() -> fail()), worker);
+        try (var c = open(lane)) {
+            assertTrue(entered.await(1, TimeUnit.SECONDS));
+        } finally {
+            worker.shutdownNow();
+        }
+        assertTrue(interrupted.await(1, TimeUnit.SECONDS));
+        assertTrue(worker.awaitTermination(1, TimeUnit.SECONDS));
+    }
+
+
+    @Test
+    void d04CompletionWakesCurrentInboxButCannotHideDisconnect() throws Exception {
+        var inbox = new Channel.Inbox();
+        var lane = new SamplingLane(new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, 0)),
+                new MemorySampler(() -> fail()), work::add);
+        var c = open(lane);
+        lane.onIdle(inbox::wake);
+        work.remove().run();
+        assertTimeoutPreemptively(java.time.Duration.ofSeconds(1),
+                () -> assertNull(inbox.read(5 * SECOND)));
+        inbox.wake();
+        inbox.onClose(null, 1011, "");
+        assertThrows(java.io.IOException.class, () -> inbox.drain(c));
+    }
+
 }

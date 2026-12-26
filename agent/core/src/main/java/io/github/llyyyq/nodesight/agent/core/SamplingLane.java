@@ -13,11 +13,20 @@ final class SamplingLane {
     private final CpuSampler cpu;
     private final MemorySampler memory;
     private final Executor executor;
+    private volatile Runnable wakeup;
 
     SamplingLane(CpuSampler cpu, MemorySampler memory, Executor executor) {
         this.cpu = cpu;
         this.memory = memory;
         this.executor = executor;
+    }
+
+    void onIdle(Runnable wakeup) {
+        this.wakeup = wakeup;
+    }
+
+    boolean busy() {
+        return busy.get();
     }
 
     record Result(long finished, Instant sampledAt, CpuSampler.Sample cpu, MemorySampler.Sample memory) {}
@@ -50,14 +59,31 @@ final class SamplingLane {
                 if (baseline) {
                     cpu.reset();
                 }
-                var value = cpu.sample();
+                CpuSampler.Sample value;
+                try {
+                    value = cpu.sample();
+                } catch (RuntimeException failure) {
+                    value = CpuSampler.Missing.READ_FAILED;
+                }
                 if (round.cancelled || round.expired(clock.getAsLong())) {
                     return;
                 }
-                var physical = !baseline && includeMemory ? memory.sample() : null;
+                MemorySampler.Sample physical = null;
+                if (!baseline && includeMemory) {
+                    try {
+                        physical = memory.sample();
+                    } catch (RuntimeException failure) {
+                        physical = MemorySampler.Missing.READ_FAILED;
+                    }
+                }
                 round.result = new Result(clock.getAsLong(), Instant.now(), value, physical);
             } finally {
                 busy.set(false);
+                // 旧任务释放时唤醒当前连接，结果仍只属于投递它的轮次。
+                var notifyIdle = wakeup;
+                if (notifyIdle != null) {
+                    notifyIdle.run();
+                }
             }
         });
         return round;

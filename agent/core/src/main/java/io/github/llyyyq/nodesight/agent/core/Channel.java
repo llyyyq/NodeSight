@@ -6,6 +6,7 @@ import java.net.http.HttpClient;
 import java.net.http.WebSocket;
 import java.net.http.WebSocketHandshakeException;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
@@ -44,6 +45,7 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySam
                     throw new IOException();
                 }
                 try (var session = new ReportSession(binding, welcome, lane, System.nanoTime())) {
+                    lane.onIdle(inbox::wake);
                     long connected = System.nanoTime();
                     while (true) {
                         inbox.drain(session);
@@ -71,6 +73,7 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySam
             } catch (IOException | java.util.concurrent.TimeoutException | IllegalArgumentException transientError) {
                 // 会话内未确认的点随本轮丢弃。
             } finally {
+                lane.onIdle(null);
                 if (socket != null) {
                     socket.abort();
                 }
@@ -86,23 +89,44 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySam
     }
 
     static final class Inbox implements WebSocket.Listener {
-        private final ArrayBlockingQueue<String> events = new ArrayBlockingQueue<>(16);
+        private static final int CAPACITY = 16;
+        private final ArrayDeque<String> events = new ArrayDeque<>(CAPACITY);
         private final StringBuilder fragments = new StringBuilder();
-        private volatile boolean closed;
+        private boolean closed;
+        private boolean signalled;
         private volatile boolean denied;
 
-        String read(long nanos) throws IOException, InterruptedException {
-            String text = events.poll(Math.max(0, nanos), TimeUnit.NANOSECONDS);
+        // 唤醒信号可合并，不占控制帧队列。先发布再唤醒也不会丢失通知。
+        synchronized void wake() {
+            signalled = true;
+            notifyAll();
+        }
+
+        synchronized String read(long nanos) throws IOException, InterruptedException {
+            long start = System.nanoTime();
+            long left = nanos;
+            while (!closed && !signalled && events.isEmpty() && left > 0) {
+                TimeUnit.NANOSECONDS.timedWait(this, left);
+                left = nanos - (System.nanoTime() - start);
+            }
+            signalled = false;
             if (closed) {
                 throw new IOException();
             }
-            return text;
+            return events.poll();
+        }
+
+        private synchronized int ready() throws IOException {
+            if (closed) {
+                throw new IOException();
+            }
+            return events.size();
         }
 
         void drain(ReportSession session) throws IOException, InterruptedException {
             // 只处理当前批次，持续入站不能饿死心跳。
-            int ready = events.size();
-            for (int i = 0; i < ready; i++) {
+            int batch = ready();
+            for (int i = 0; i < batch; i++) {
                 session.receive(read(0), System::nanoTime);
             }
         }
@@ -111,9 +135,19 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySam
             return denied;
         }
 
-        private void stop() {
+        private synchronized boolean offer(String text) {
+            if (closed || events.size() >= CAPACITY) {
+                stop();
+                return false;
+            }
+            events.add(text);
+            notifyAll();
+            return true;
+        }
+
+        private synchronized void stop() {
             closed = true;
-            events.offer("");
+            notifyAll();
         }
 
         @Override
@@ -124,8 +158,7 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySam
             }
             fragments.append(data);
             if (last) {
-                if (!events.offer(fragments.toString())) {
-                    stop();
+                if (!offer(fragments.toString())) {
                     return null;
                 }
                 fragments.setLength(0);

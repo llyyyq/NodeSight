@@ -15,7 +15,6 @@ import static io.github.llyyyq.nodesight.agent.core.Protocol.*;
 final class ReportSession implements AutoCloseable {
     private static final long HEARTBEAT = TimeUnit.SECONDS.toNanos(10);
     private static final long PERIOD = CpuSampler.DEFAULT_PERIOD.toNanos();
-    private static final long POLL = TimeUnit.MILLISECONDS.toNanos(25);
     private final SamplingLane lane;
     private final boolean memory;
     private SamplingLane.Round round;
@@ -26,6 +25,7 @@ final class ReportSession implements AutoCloseable {
     private long sequence;
     private long nextBeat;
     private long nextSample;
+    private long retryAt;
     private boolean waiting;
     private boolean active;
     private boolean confirmed;
@@ -69,12 +69,12 @@ final class ReportSession implements AutoCloseable {
                 if (round.result != null) {
                     return 0;
                 }
-                delay = Math.min(delay, Math.min(POLL, SamplingLane.BUDGET - (now - round.start)));
+                delay = Math.min(delay, SamplingLane.BUDGET - (now - round.start));
                 return baseline ? Math.min(delay, nextSample - now) : delay;
             }
             delay = Math.min(delay, nextSample - now);
-            if (baseline) {
-                delay = Math.min(delay, POLL);
+            if (baseline && !lane.busy()) {
+                delay = Math.min(delay, retryAt - now);
             }
         }
         return delay;
@@ -125,11 +125,12 @@ final class ReportSession implements AutoCloseable {
         }
         discard();
         baseline = true;
+        retryAt = now;
         return unavailable();
     }
 
     private void establishBaseline(long now, LongSupplier clock) {
-        if (round == null) {
+        if (round == null && now - retryAt >= 0) {
             round = lane.start(now, clock, true, false);
         }
         if (round == null) {
@@ -141,6 +142,7 @@ final class ReportSession implements AutoCloseable {
             nextSample = result.finished() + PERIOD;
             round = null;
         } else if (round.expired(now)) {
+            retryAt = round.start + PERIOD;
             discard();
         }
     }
@@ -222,6 +224,7 @@ final class ReportSession implements AutoCloseable {
         baseline = active;
         if (active) {
             long start = now.getAsLong();
+            retryAt = start;
             nextSample = start + PERIOD;
             round = lane.start(start, now, true, false);
         }
