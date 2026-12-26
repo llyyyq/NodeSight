@@ -166,7 +166,7 @@ class DeviceIsolationTest {
         assertTrue(elapsed >= 0 && elapsed <= LIMIT, "late point " + seq);
         String value = " cpuPercent=" + (double) seq + " ";
         String memory = " memoryTotalBytes=100 memoryAvailableBytes=" + (100 - seq)
-                + " memoryUsedPercent=" + (double) seq + " memoryMissing=- ";
+                + " memoryUsedPercent=" + (seq / 100.0 * 100) + " memoryMissing=- ";
         assertTrue(output.lines().anyMatch(line -> line.startsWith("deviceId=" + id + " ")
                 && line.contains(" heartbeatStatus=ONLINE ") && line.contains(value)
                 && line.contains(" metricStatus=FRESH ") && line.contains(memory)
@@ -193,6 +193,11 @@ class DeviceIsolationTest {
                 + memory + "memoryStatus=FRESH lastMemoryAt=now\n";
         var point = "sessionId=s sequence=1 cpuPercent=1.0 missing=-" + memory + "memoryGap=false";
         checkVisible(live + point, "b", "s", 1, LIMIT);
+        // 7 / 100.0 * 100 的实际输出与 CPU 的 7.0 不同。
+        var seventh = (live + point).replace("sequence=1", "sequence=7").replace("cpuPercent=1.0", "cpuPercent=7.0")
+                .replace("memoryAvailableBytes=99", "memoryAvailableBytes=93")
+                .replace("memoryUsedPercent=1.0", "memoryUsedPercent=7.000000000000001");
+        checkVisible(seventh, "b", "s", 7, LIMIT);
         assertThrows(AssertionError.class, () -> checkVisible(live.replace(memory, " ") + point, "b", "s", 1, 0));
         assertThrows(AssertionError.class, () -> checkVisible(live + point.replace(memory, " "), "b", "s", 1, 0));
         assertThrows(AssertionError.class, () -> checkVisible(live + point, "b", "s", 1, LIMIT + 1));

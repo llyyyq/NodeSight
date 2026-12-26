@@ -290,6 +290,9 @@ final class CpuInbox implements AutoCloseable {
             closed = true;
             for (var lane : ready) {
                 abandoned.addAll(lane.waiting);
+                // 已取出的在途作业由写线程完成后扣减。
+                lane.pending -= lane.waiting.size();
+                lane.waiting.clear();
             }
             ready.clear();
         }

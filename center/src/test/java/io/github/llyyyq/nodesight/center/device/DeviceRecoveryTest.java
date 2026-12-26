@@ -77,6 +77,24 @@ class DeviceRecoveryTest {
     }
 
     @Test
+    void d02CpuOnlyCannotExtendTheLastCompleteMemoryReading() throws Exception {
+        try (var registry = open()) {
+            var device = bind(registry);
+            var session = connect(registry, device);
+            registry.heartbeat(session);
+            send(registry, session, 1, 1, 0d, new Memory(8L, 0L, null));
+            nanos.addAndGet(SECONDS.toNanos(15));
+            send(registry, session, 2, 1, 1d, Memory.NONE);
+            assertEquals("FRESH", registry.cpu(device.deviceId()).memoryStatus());
+            nanos.incrementAndGet();
+            var view = registry.cpu(device.deviceId());
+            assertEquals("STALE", view.memoryStatus());
+            assertEquals(Memory.NONE, view.memory());
+            assertEquals("FRESH", view.status());
+        }
+    }
+
+    @Test
     void d02IndependentFreshnessIgnoresLateSamplesAndNeverRevivesEarlierEpoch() throws Exception {
         var complete = new Memory(8L, 2L, null);
         var partial = new Memory(16L, null, Memory.Missing.UNAVAILABLE);

@@ -66,8 +66,39 @@ class CpuInboxTest {
             inbox.close();
             assertEquals(REJECTED, waiting.join().status());
             assertEquals(REJECTED, inbox.offer(a, point(a, 2), 1).join().status());
+            // 迟到的断连不应发现已拒绝的积压，再向已关闭的执行器提交清理任务。
+            inbox.change("a", a, null, () -> true);
         }
         assertEquals(1, closes.get());
+    }
+
+    @Test
+    void d03CloseRejectsWaitingJobsAndLetsInFlightCommitBeforeStorageCloses() throws Exception {
+        var path = dir.resolve("close.db");
+        try (var inbox = new CpuInbox(new CpuHistory(path, clock, p -> true), clock, System::nanoTime);
+             var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            inbox.attach(a, true);
+            inbox.attach(b, true);
+            var first = inbox.offer(a, point(a, 1), 0);
+            assertTrue(inserting.await(3, TimeUnit.SECONDS));
+            var queued = inbox.offer(a, point(a, 2), 1);
+            var other = inbox.offer(b, point(b, 1), 2);
+            var closing = executor.submit(inbox::close);
+            try {
+                assertEquals(REJECTED, queued.get(3, TimeUnit.SECONDS).status());
+                assertEquals(REJECTED, other.get(3, TimeUnit.SECONDS).status());
+                assertFalse(first.isDone());
+                assertFalse(closing.isDone());
+            } finally {
+                release.countDown();
+            }
+            closing.get(3, TimeUnit.SECONDS);
+            assertEquals(ACCEPTED, first.get(3, TimeUnit.SECONDS).status());
+        }
+        try (var history = new CpuHistory(path, clock, p -> true)) {
+            assertEquals(java.util.List.of(point(a, 1)), history.history("a", Instant.EPOCH, now));
+            assertTrue(history.history("b", Instant.EPOCH, now).isEmpty());
+        }
     }
 
     @Test

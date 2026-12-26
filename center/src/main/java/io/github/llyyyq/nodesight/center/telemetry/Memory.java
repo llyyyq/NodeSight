@@ -20,6 +20,6 @@ public record Memory(Long totalBytes, Long availableBytes, Missing missing) {
     }
 
     public Double usedPercent() {
-        return availableBytes == null ? null : (totalBytes - availableBytes) * 100.0 / totalBytes;
+        return availableBytes == null ? null : (totalBytes - availableBytes) / (double) totalBytes * 100;
     }
 }

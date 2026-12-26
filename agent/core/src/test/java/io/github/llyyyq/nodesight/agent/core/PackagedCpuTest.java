@@ -441,9 +441,91 @@ class PackagedCpuTest {
         }
     }
 
+    @Test
+    void centerCloseEvidence() throws Exception {
+        class Probe extends Process {
+            final java.io.ByteArrayOutputStream input = new java.io.ByteArrayOutputStream();
+            boolean alive = true;
+            boolean forced;
+            boolean timeout;
+            int exitCode;
+
+            public java.io.OutputStream getOutputStream() { return input; }
+            public java.io.InputStream getInputStream() { throw new UnsupportedOperationException(); }
+            public java.io.InputStream getErrorStream() { throw new UnsupportedOperationException(); }
+            public int waitFor() { throw new UnsupportedOperationException(); }
+            public int exitValue() {
+                if (alive) {
+                    throw new IllegalThreadStateException();
+                }
+                return exitCode;
+            }
+            public void destroy() { forced = true; }
+            public boolean waitFor(long limit, TimeUnit unit) {
+                assertTrue(limit > 0 && unit.toSeconds(limit) <= 10);
+                alive = !forced && timeout;
+                return !alive;
+            }
+        }
+
+        var crashed = new Probe();
+        crashed.alive = false;
+        crashed.exitCode = 7;
+        assertThrows(AssertionError.class, () -> new Center(crashed).quit());
+
+        var automatic = new Center(crashed);
+        assertThrows(AssertionError.class, automatic::close);
+        automatic.close();
+        crashed.exitCode = 0;
+        assertThrows(AssertionError.class, () -> new Center(crashed).quit());
+        assertEquals(0, crashed.input.size());
+
+        var failed = new Probe();
+        failed.exitCode = 7;
+        var abnormal = new Center(failed);
+        assertThrows(AssertionError.class, abnormal::close);
+        abnormal.close();
+        assertEquals("quit\n", failed.input.toString(StandardCharsets.UTF_8));
+        assertFalse(failed.forced);
+
+        var explicit = new Probe();
+        var stopped = new Center(explicit);
+        stopped.quit();
+        stopped.close();
+        stopped.close();
+        assertThrows(AssertionError.class, stopped::quit);
+        assertEquals("quit\n", explicit.input.toString(StandardCharsets.UTF_8));
+        assertFalse(explicit.forced);
+
+        var normal = new Probe();
+        var center = new Center(normal);
+        center.close();
+        center.close();
+        assertEquals("quit\n", normal.input.toString(StandardCharsets.UTF_8));
+        assertFalse(normal.forced);
+        assertFalse(normal.isAlive());
+
+        var broken = new Probe();
+        broken.outputWriter(StandardCharsets.UTF_8).close();
+        assertThrows(IOException.class, () -> new Center(broken).close());
+        assertTrue(broken.forced);
+        assertFalse(broken.isAlive());
+
+        var stuck = new Probe();
+        stuck.timeout = true;
+        assertThrows(AssertionError.class, () -> new Center(stuck).close());
+        assertTrue(stuck.forced);
+        assertFalse(stuck.isAlive());
+    }
+
     private final class Center implements AutoCloseable {
         private final Process process;
+        private boolean reaped;
         private final LinkedBlockingQueue<String> output = new LinkedBlockingQueue<>(256);
+
+        Center(Process process) {
+            this.process = process;
+        }
 
         Center(int port) throws IOException {
             Path jar = ROOT.resolve("center/target/nodesight-center.jar");
@@ -497,17 +579,34 @@ class PackagedCpuTest {
             assertTrue(command(action + " " + device).contains("ok " + action), "State change failed");
         }
 
-        void quit() throws Exception {
-            var writer = process.outputWriter(StandardCharsets.UTF_8);
-            writer.write("quit\n");
-            writer.flush();
-            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        void quit() throws IOException, InterruptedException {
+            if (!process.isAlive()) {
+                reaped = true;
+                fail("Center exited before quit, exit code " + process.exitValue());
+            }
+            try {
+                var writer = process.outputWriter(StandardCharsets.UTF_8);
+                writer.write("quit\n");
+                writer.flush();
+                assertTrue(process.waitFor(10, TimeUnit.SECONDS), "Center quit timed out");
+            } catch (IOException | InterruptedException | RuntimeException | AssertionError failure) {
+                try {
+                    stop(process);
+                    reaped = true;
+                } catch (InterruptedException | RuntimeException | AssertionError cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
+            reaped = true;
             assertEquals(0, process.exitValue());
         }
 
         @Override
-        public void close() throws InterruptedException {
-            stop(process);
+        public void close() throws IOException, InterruptedException {
+            if (!reaped) {
+                quit();
+            }
         }
     }
 }
