@@ -138,6 +138,27 @@ class MemoryIntegrationTest {
     }
 
     @Test
+    void d02CpuOnlyFrameWithinJointGrantDoesNotRefreshMemoryOrInventReason() throws Exception {
+        try (var c = open("cpu", "memory")) {
+            submit(c, joint(c), "ACCEPTED");
+            var first = registry.cpu(c.deviceId()).lastMemoryAt();
+            assertNotNull(first);
+            submit(c, metric(c).put("sequence", 2), "ACCEPTED");
+            assertEquals(first, registry.cpu(c.deviceId()).lastMemoryAt());
+            String absent = "memoryTotalBytes=- memoryAvailableBytes=- memoryUsedPercent=- memoryMissing=- ";
+            assertTrue(ConsoleProbe.query(registry, c.deviceId()).lines().anyMatch(line ->
+                    line.startsWith("deviceId=") && line.contains(absent + "memoryStatus=FRESH lastMemoryAt=" + first)));
+            submit(c, joint(c).put("sequence", 3), "ACCEPTED");
+            var rows = ConsoleProbe.query(registry, c.deviceId()).lines().filter(l -> l.startsWith("sessionId=")).toList();
+            assertEquals(3, rows.size());
+            assertTrue(rows.get(0).endsWith("memoryGap=false"));
+            assertTrue(rows.get(1).endsWith(" gap=false " + absent + "memoryGap=true"));
+            assertTrue(rows.get(2).contains(" gap=false "));
+            assertTrue(rows.get(2).endsWith("memoryUsedPercent=75.0 memoryMissing=- memoryGap=true"));
+        }
+    }
+
+    @Test
     void d02PartialAndAbsentReadingsNeverBorrowValuesAndOnlyBreakTheirOwnSeries() throws Exception {
         try (var c = open("cpu", "memory")) {
             var point = joint(c);
