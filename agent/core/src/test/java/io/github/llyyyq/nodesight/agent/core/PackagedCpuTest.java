@@ -315,7 +315,7 @@ class PackagedCpuTest {
         return match.find() ? match.group(1) : "";
     }
 
-    private static String field(String row, String name) {
+    static String field(String row, String name) {
         String result = value(row, name);
         assertFalse(result.isEmpty(), "Missing history field " + name);
         return result;
@@ -455,7 +455,7 @@ class PackagedCpuTest {
         return new ProcessBuilder(args).directory(temp.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
     }
 
-    private Path generateCertificate() throws Exception {
+    Path generateCertificate() throws Exception {
         Path store = temp.resolve("test.p12");
         var builder = launch(BIN.resolve("keytool.exe").toString(), "-genkeypair", "-alias", "test",
                 "-keyalg", "EC", "-storetype", "PKCS12", "-keystore", store.toString(),
@@ -556,7 +556,7 @@ class PackagedCpuTest {
         assertFalse(stuck.isAlive());
     }
 
-    private final class Center implements AutoCloseable {
+    final class Center implements AutoCloseable {
         private final Process process;
         private boolean reaped;
         private final LinkedBlockingQueue<String> output = new LinkedBlockingQueue<>(256);
