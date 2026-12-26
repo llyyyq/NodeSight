@@ -181,7 +181,8 @@ class WindowsNetworkTargetTest {
     void d01OneTableExcludesAmbiguousUnsafeAndUnverifiedAliases() throws Exception {
         var names = List.of("有线 网络", "Down", "down", "Same", "SAME", "same", "loop", "filter", "bad",
                 "x\nz", "x\u001b[31m", "x\u202ez", "x\u2066z", "x\u2028z", "x\u0085z", " ", "USB 2", "noIndex",
-                "wired", "WIRED", "x\u200bz", "x\u2029z");
+                "wired", "WIRED", "x\u200bz", "x\u2029z", "\u00a0", "\u202f", " \u00a0\u3000\u202f ",
+                "x\ufffdz", " 有线\u00a0网络 2 ");
         try (var table = new Table(names.size())) {
             for (int i = 0; i < names.size(); i++) {
                 alias = names.get(i);
@@ -196,12 +197,12 @@ class WindowsNetworkTargetTest {
             var snapshot = WindowsNetwork.candidates(table);
             assertEquals(1, table.calls);
             assertEquals(1, table.releases);
-            assertEquals(Set.of("有线 网络", "USB 2"), snapshot.keySet());
+            assertEquals(Set.of("有线 网络", "USB 2", " 有线\u00a0网络 2 "), snapshot.keySet());
             assertEquals(WindowsNetwork.bind("usb 2", table.data), snapshot.get("USB 2"));
             assertEquals(WindowsNetwork.bind("有线 网络", table.data), snapshot.get("有线 网络"));
             assertThrows(UnsupportedOperationException.class, snapshot::clear);
             table.data.clear();
-            assertEquals(2, snapshot.size());
+            assertEquals(3, snapshot.size());
         }
     }
 

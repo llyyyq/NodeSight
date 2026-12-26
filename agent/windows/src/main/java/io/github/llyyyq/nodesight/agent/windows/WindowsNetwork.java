@@ -133,7 +133,10 @@ public final class WindowsNetwork {
     }
 
     private static boolean displayable(String name) {
-        return !name.isBlank() && name.codePoints().noneMatch(ch -> switch (Character.getType(ch)) {
+        if (name.codePoints().allMatch(ch -> Character.isWhitespace(ch) || Character.isSpaceChar(ch))) {
+            return false;
+        }
+        return name.codePoints().noneMatch(ch -> switch (Character.getType(ch)) {
             case Character.CONTROL, Character.FORMAT, Character.LINE_SEPARATOR, Character.PARAGRAPH_SEPARATOR -> true;
             default -> ch == 0xfffd;
         });

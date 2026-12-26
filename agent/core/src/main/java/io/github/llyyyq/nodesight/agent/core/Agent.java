@@ -98,9 +98,10 @@ public final class Agent {
     }
 
     private static String safeName(String text) throws IOException {
-        require(text != null && !text.isBlank() && text.codePoints().noneMatch(c ->
-                Character.isISOControl(c) || Character.getType(c) == Character.FORMAT
-                        || Character.getType(c) == Character.SURROGATE || c == 0x2028 || c == 0x2029));
+        require(text != null && text.codePoints().anyMatch(c ->
+                !Character.isWhitespace(c) && !Character.isSpaceChar(c)));
+        require(text.codePoints().noneMatch(c -> Character.isISOControl(c) || Character.getType(c) == Character.FORMAT
+                || Character.getType(c) == Character.SURROGATE || c == 0x2028 || c == 0x2029 || c == 0xfffd));
         return text;
     }
 
