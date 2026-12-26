@@ -1,6 +1,6 @@
 # NodeSight 采集端
 
-这份说明适用于同机运行中心和采集端的终端预览。当前只采集整机 CPU。Windows 和 Linux 分别打包，Windows 已完成[真实发行包复验](../MEMORY.md#cpu-终端预览复审记录)，Linux 实机采样与文件权限待验。
+本说明适用于同机运行中心和采集端的终端预览。`9b1d416` 只采集整机 CPU。M1a-2 开发版可选内存采集。Windows 版已通过[联合上报复验](../MEMORY.md#联合上报独立复验)。Linux 版单独打包，实机采样与凭据权限待验。
 
 ## 准备发行包和证书
 
@@ -26,7 +26,7 @@ $cert = Join-Path $HOME '.nodesight-local\center.cer'
 
 ## 绑定一次
 
-绑定时会发送平台与 CPU 采集能力。运行时上报设备和会话编号、样本序号、采集时间、整机 CPU 百分比或缺失原因。每条样本还会带回中心给出的[授权编号](../contracts/README.md#暂停与恢复)，以区分暂停前后的采样区间。中心按接收时间保留最近 24 小时的指标。
+默认绑定只申请 CPU。开发版如需[同时上报内存](#可选的内存采集)，请在兑换绑定码之前选好对应命令。运行时上报设备和会话编号、样本序号、采集时间、整机 CPU 百分比或缺失原因。每条样本还会带回中心给出的[授权编号](../contracts/README.md#暂停与恢复)，以区分暂停前后的采样区间。中心按接收时间保留最近 24 小时的指标。
 
 1. 在中心终端输入 `issue 开发机`。一次性绑定码的有效期为 10 分钟。
 2. 在采集端终端执行下方命令。地址严格使用 `https://127.0.0.1:端口`，末尾不加斜杠。若中心以端口 `0` 启动，改填启动时显示的实际端口。
@@ -36,6 +36,18 @@ $cert = Join-Path $HOME '.nodesight-local\center.cer'
 ```powershell
 & $java -jar $jar bind $dataDir https://127.0.0.1:8443 $cert
 ```
+
+### 可选的内存采集
+
+默认和既有的 CPU 绑定均保持原范围。首次绑定且希望同时采集整机物理内存时，先使用配套的新版中心，将上面的绑定命令换成下面这条。两种绑定命令只需选择一种。
+
+```powershell
+& $java -jar $jar bind $dataDir https://127.0.0.1:8443 $cert --memory
+```
+
+确认提示包含内存总量和可用量（字节）后再输入 `YES`。中心从同一次读取计算使用率。缺少可用量时，中心只展示总量和缺失原因。每次连接都核对[上报范围](../contracts/README.md#绑定和版本配合)。若旧中心已接受绑定但不支持内存，先升级中心，再用原目录执行 `run`。
+
+已绑定 CPU 的设备若要扩展上报范围，须重新授权。撤销会永久作废原凭据，请先核对设备编号。用新码和新的私有目录重新绑定，后续 `run` 指向新目录。新设备编号与旧编号分开查询历史。
 
 ## 启动与停止
 
@@ -69,7 +81,7 @@ java -jar agent/linux/target/nodesight-agent-linux.jar run "$HOME/.nodesight-age
 |---|---|---|
 | 1 | 输入 `list`，等首个采样区间结束再查一次。 | 先看到 `ONLINE`，正常采集后出现 `FRESH` 和 CPU 百分比。初始无值显示 `-`。 |
 | 2 | 输入 `pause <deviceId>`，约 1 秒后输入 `resume <deviceId>`，立即查 `list`。 | 旧值保持 `STALE`。采集端收到恢复确认并重新采满 5 秒后，才会有新的有效值。 |
-| 3 | 输入 `history <deviceId> 15`。 | 暂停前后的 `sessionId` 相同，序号递增，恢复后的首点标为 `gap=true`。 |
+| 3 | 重复查询 `list`，等 `metricStatus=FRESH` 后再输入 `history <deviceId> 15`。 | 暂停前后的 `sessionId` 相同，序号递增，恢复后的首点标为 `gap=true`。 |
 | 4 | 再暂停约 20 秒，间隔至少 10 秒查询两次 `list` 和 `history <deviceId> 15`，随后恢复。 | 暂停时 `state=PAUSED`，`lastHeartbeatAt` 仍会更新，历史没有新增点。恢复后等到新点再继续。 |
 | 5 | 在中心输入 `quit`，保持采集端运行。用原目录、证书和端口[重启中心](../center/README.md#启动本机中心)，重新查看状态与历史。 | 采集端自动重连。旧历史仍在，新会话从序号 1 开始，断线期间没有补传。 |
 | 6 | 确认是测试设备后输入 `revoke <deviceId>`。 | 此操作永久作废该凭据。当前采集进程停止重连并退出，退出码为 1。再次接入需要新绑定。 |
@@ -84,3 +96,11 @@ java -jar agent/linux/target/nodesight-agent-linux.jar run "$HOME/.nodesight-age
 ```
 
 [发行包测试](core/src/test/java/io/github/llyyyq/nodesight/agent/core/PackagedCpuTest.java)默认跳过，需确认启用后实际执行。测试用受控输入完成 HTTPS 绑定，再由 Windows JAR 执行 `run`。短暂停用例核对恢复后的完整采样区间。首次心跳故障用例使用临时数据库和中心发行包的 SQLite 驱动，验证解除故障后原进程能自行恢复。真实终端的确认和无回显输入仍需按[绑定步骤](#绑定一次)单独核对。
+
+### 联合上报验证
+
+在同一版本的中心和 Windows 采集端完成打包后，另行启用以下用例。它会读取本机 CPU 和物理内存，并在临时回环中心核对 `list`、`history`、暂停恢复与撤销。两个开关都要启用，并确认报告中 `jointMemoryLifecycle` 实际执行且没有跳过。 恢复后先查同一设备处于 `ACTIVE`、`ONLINE` 且两项旧值均为 `STALE`。同会话首个新增样本的采集时间距发出恢复命令至少 5 秒，`gap` 与 `memoryGap` 均为 `true`，随后两项均为 `FRESH`。
+
+```powershell
+.\mvnw.cmd -o -B -ntp -pl agent/core "-Dtest=PackagedCpuTest#jointMemoryLifecycle" "-Dnodesight.packagedCpu=true" "-Dnodesight.packagedMemory=true" test
+```

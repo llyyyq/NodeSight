@@ -45,7 +45,7 @@
 
 [WAL 支持读写并行，同一时刻只有一个写者](https://sqlite.org/wal.html)。数据库、WAL 和共享内存文件放同一台主机的本地磁盘。选用捆绑 SQLite **3.51.3 或更高已修复版本**的驱动，构建记录核查 `sqlite_version()`。写连接使用 [`synchronous=FULL`](https://sqlite.org/pragma.html#pragma_synchronous)。读取用独立连接，及时结束长查询。
 
-本轮 CPU 采用单写线程、逐点事务。提交后即可确认，单点回滚不影响其他设备。处理完 32 条或完成某一条后发现本轮已用满 50 毫秒，线程会让出执行机会，供清理等工作运行。50 毫秒不截断正在执行的事务或 SQLite 忙等待。授权变更优先于下一条写入。按[双设备负载](#一天的指标)实测提交开销和可见延迟，再决定是否值得合并多条写入。
+CPU 与内存共用一条样本，采用单写线程、逐点事务。提交后即可确认，单点回滚不影响其他设备。处理完 32 条或完成某一条后发现本轮已用满 50 毫秒，线程会让出执行机会，供清理等工作运行。50 毫秒不截断正在执行的事务或 SQLite 忙等待。授权变更优先于下一条写入。[双设备回环验证](../MEMORY.md#联合上报独立复验)达到终端可见性目标，保留单点提交。长稳和慢写测试若显示提交成本过高，再评估合并事务。
 
 - 每个采样时刻一行，设备与会话标识映射到内部整数键。外部身份仍按契约校验。历史索引按设备与中心接收时间组织。保留采集时间、接收时间和缺失原因，区分缺失与零。
 - 按[留存规则](requirements.md#72-哪些信息会离开设备)在查询时排除过期记录，后台小批清理并监控检查点。为活跃会话保留已清理的最大序号。仍在库的键先判重复或冲突，已清理区间内无记录的迟到序号拒收并计数。联调时覆盖过期重放和窗口内乱序。磁盘满或写失败时显示存储异常，不确认未落盘的数据。
@@ -55,7 +55,9 @@
 
 **当前 CPU 口径**　[Windows 适配器](../agent/windows/src/main/java/io/github/llyyyq/nodesight/agent/windows/WindowsCpu.java)使用 JNA 5.17.0 读取整机累计时间。多处理器组时报告受限。[Linux 适配器](../agent/linux/src/main/java/io/github/llyyyq/nodesight/agent/linux/LinuxCpu.java)使用 `/proc/stat` 的整机汇总行，取前八项，将 `idle` 与 `iowait` 计为空闲，`steal` 计入忙碌，不再叠加 `guest` 和 `guest_nice`。JNA 仅为 Windows 模块的依赖。
 
-默认采样间隔为 5 秒。没有前值、计数回退或总增量为零时，采样器报告缺失。总增量为正且忙碌增量为零时，结果是有效的 0%。读取失败后清空前值，下次成功读取时重新建立基准。下表其余指标属于后续计划。
+默认采样间隔为 5 秒。没有前值、计数回退或总增量为零时，采样器报告缺失。总增量为正且忙碌增量为零时，结果是有效的 0%。读取失败后清空前值，下次成功读取时重新建立基准。
+
+**内存采集**　[Windows](../agent/windows/src/main/java/io/github/llyyyq/nodesight/agent/windows/WindowsMemory.java) 复用 JNA 读取物理内存总量与可用量。[Linux](../agent/linux/src/main/java/io/github/llyyyq/nodesight/agent/linux/LinuxMemory.java) 读取 `/proc/meminfo` 中的 `MemTotal` 和 `MemAvailable`，按 1024 换算为字节。两端共用[缺失与授权约定](../contracts/README.md#cpu-与内存联合上报)。表中卷容量、网络速率和 TCP 统计仍在规划。
 
 | 位置 | 采集办法 | 限制开销与误判 |
 |---|---|---|

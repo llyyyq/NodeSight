@@ -1,6 +1,6 @@
 # NodeSight Center
 
-中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定、WSS 心跳和整机 CPU 指标。所有者通过启动进程的本机终端管理设备、查询当前值和历史。
+中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定、WSS 心跳和整机 CPU 指标。M1a-2 开发版还支持[可选内存采集](../agent/README.md#可选的内存采集)。所有者通过启动进程的本机终端管理设备、查询当前值和历史。
 
 ## 构建与运行
 
@@ -72,6 +72,8 @@ $keys = Join-Path $homeDir 'center.p12'
 
 中心启动时为缺少授权编号的历史表增加 `epoch` 列，旧点按原会话的编号 1 保留，去重键不变。旧版没有记录的暂停边界无法追溯。升级后产生的样本会保留授权编号，重启后仍可识别短暂停留下的断点。
 
+M1a-2 开发版会在启动时为原表增加内存总量、可用量和缺失原因三列。旧记录保持原样，空列表示当时没有上报内存。升级前先正常停机并备份数据目录，升级中心后再启动配套采集端。原 CPU 绑定可继续使用。
+
 ### 查看 CPU 指标
 
 在[采集端](../agent/README.md)执行 `run` 后，在中心输入 `list`。先看 `state` 和 `heartbeatStatus`，再看 `metricStatus`。即使设备已经 `ONLINE`，建立采样基准期间也可能还没有 CPU 值。
@@ -84,10 +86,33 @@ $keys = Join-Path $homeDir 'center.p12'
 
 把 `list` 中的设备编号替换到 `history <deviceId> 15`。首行 `samples` 计入缺失点。每行给出会话、序号、采集与接收时间、CPU 或缺失原因。两端时差超过 10 秒时标为 `skew=true`。当前点缺失时标为 `gap=true`。查询结果中有前一点时，前一点缺失、会话或授权编号变化、接收间隔超过 10 秒也会标记缺口。短暂停同样会留下断点。缺口不补零。撤销不会清除已提交且仍在保留期内的历史。
 
+### 查看内存指标
+
+在 M1a-2 开发版中，先用 `list` 核对 `deviceId` 和 `capabilities`。默认绑定的 `memoryStatus=NOT_ENABLED` 表示没有启用内存。启用后，用同一个设备编号查询 `history <deviceId> 15`。
+
+| 字段 | 读法 |
+|---|---|
+| `memoryTotalBytes`、`memoryAvailableBytes` | 整机物理内存总量和可用量，单位为字节。可用量为 0 时使用率是 100%。 |
+| `memoryUsedPercent`、`memoryMissing` | 中心只用同一点的两项读数计算使用率。只有总量时使用率为 `-`，保留缺失原因。 |
+| `lastMemoryAt`、`memoryStatus` | 最近一组完整读数的接收时间与新鲜度，独立于 CPU。没有完整读数为 `MISSING`。暂停、授权变化、心跳超时或超过 15 秒未更新时旧读数为 `STALE`。 |
+| `memoryGap` | 内存使用率曲线在此处断开。只上报 CPU 时每行均为 `true`，表示没有内存数据。判断 CPU 是否断档请看 `gap`。 |
+
+例如上一条完整读数在 5 秒前到达，这次只读到总量，`list` 仍可能显示 `memoryStatus=FRESH`，同时显示 `memoryUsedPercent=-`。前者描述上次完整读数，后者是本次采样的结果。查历史可以分别看到两条记录。
+
 ## 开发与验证
 
 - [中心构建文件](pom.xml)配置 JAR 清单和运行库复制。[命令行入口](src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java)负责启动和退出，[入口测试](src/test/java/io/github/llyyyq/nodesight/center/NodeSightCenterTest.java)覆盖参数、独占目录与停机。
 - 从根目录运行 `.\mvnw.cmd -pl center "-Dtest=DeviceAccessIntegrationTest" test`，用临时数据库和 JDK 客户端验证[绑定、重连、暂停与撤销](src/test/java/io/github/llyyyq/nodesight/center/transport/DeviceAccessIntegrationTest.java)。Linux 和 macOS 使用 `./mvnw`。报告位于 `center/target/surefire-reports/`。
+
+### 双设备隔离测试
+
+在 M1a-2 的完整仓库根目录执行。此项需要与采集端共用的 `contracts/examples/metric-v2-memory.json`。默认构建跳过 60 秒的负载用例，单独执行时在测试报告中确认 `d06DuplicateFloodKeepsBothDevicesOnlineAndEveryNormalPointVisible` 已运行。
+
+```powershell
+.\mvnw.cmd -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,MemoryIntegrationTest,CpuHistoryTest" test
+```
+
+两台同名设备用不同绑定连接临时回环中心。一端每秒重复发送同一个 CPU 样本两次，另一端每 5 秒发送一条 CPU 与内存联合样本。按 [D06](../docs/requirements.md#91-m1a--设备和数据) 检查重复入库、心跳和逐点可见性。输出中的 `worstUs` 是正常端从发送前到收到回执并完成 `list` 与 `history` 查询的最大耗时，单位为微秒。样本由测试构造，真实采集程序另见[发行包联调](../agent/README.md#联合上报验证)。
 
 ## 心跳与会话隔离
 
