@@ -1,6 +1,7 @@
 package io.github.llyyyq.nodesight.center;
 
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+import io.github.llyyyq.nodesight.center.telemetry.Memory;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -73,12 +74,15 @@ final class OwnerConsole {
             for (var device : devices) {
                 var cpu = registry.cpu(device.deviceId());
                 out.printf("deviceId=%s state=%s platform=%s capabilities=%s firstSeenAt=%s"
-                                + " lastHeartbeatAt=%s heartbeatStatus=%s cpuPercent=%s lastMetricAt=%s metricStatus=%s droppedSamples=%d alias=%s%n",
+                                + " lastHeartbeatAt=%s heartbeatStatus=%s cpuPercent=%s lastMetricAt=%s metricStatus=%s droppedSamples=%d"
+                                + " %s memoryStatus=%s lastMemoryAt=%s alias=%s%n",
                         device.deviceId(), device.state(), device.platform(), String.join(",", device.capabilities()),
                         device.firstSeenAt(), device.lastHeartbeatAt() == null ? "-" : device.lastHeartbeatAt(),
                         device.state() == DeviceAccess.State.ACTIVE ? device.heartbeatStatus() : "-",
                         cpu.percent() == null ? "-" : cpu.percent(), cpu.receivedAt() == null ? "-" : cpu.receivedAt(),
-                        cpu.status(), cpu.dropped(), validAlias(device.alias()) ? device.alias() : "<hidden>");
+                        cpu.status(), cpu.dropped(), memoryFields(cpu.memory()),
+                        device.capabilities().contains("memory") ? cpu.memoryStatus() : "NOT_ENABLED",
+                        field(cpu.lastMemoryAt()), validAlias(device.alias()) ? device.alias() : "<hidden>");
             }
             return;
         }
@@ -125,15 +129,27 @@ final class OwnerConsole {
         for (var point : points) {
             boolean skew = Duration.between(point.sampledAt(), point.receivedAt()).abs()
                     .compareTo(Duration.ofSeconds(10)) > 0;
-            boolean gap = point.missing() != null || prior != null && (prior.missing() != null
-                    || !prior.sessionId().equals(point.sessionId()) || prior.epoch() != point.epoch()
+            boolean boundary = prior != null && (!prior.sessionId().equals(point.sessionId()) || prior.epoch() != point.epoch()
                     || point.receivedAt().isAfter(prior.receivedAt().plusSeconds(10)));
-            out.printf("sessionId=%s sequence=%d sampledAt=%s receivedAt=%s cpuPercent=%s missing=%s skew=%s gap=%s%n",
+            boolean gap = boundary || point.missing() != null || prior != null && prior.missing() != null;
+            boolean memoryGap = boundary || point.memory().availableBytes() == null
+                    || prior != null && prior.memory().availableBytes() == null;
+            out.printf("sessionId=%s sequence=%d sampledAt=%s receivedAt=%s cpuPercent=%s missing=%s skew=%s gap=%s"
+                            + " %s memoryGap=%s%n",
                     ID.matcher(point.sessionId()).matches() ? point.sessionId() : "-", point.sequence(), point.sampledAt(), point.receivedAt(),
                     point.cpuPercent() == null ? "-" : point.cpuPercent(),
-                    point.missing() == null ? "-" : point.missing(), skew, gap);
+                    point.missing() == null ? "-" : point.missing(), skew, gap, memoryFields(point.memory()), memoryGap);
             prior = point;
         }
+    }
+
+    private static String memoryFields(Memory memory) {
+        return "memoryTotalBytes=" + field(memory.totalBytes()) + " memoryAvailableBytes=" + field(memory.availableBytes())
+                + " memoryUsedPercent=" + field(memory.usedPercent()) + " memoryMissing=" + field(memory.missing());
+    }
+
+    private static Object field(Object value) {
+        return value == null ? "-" : value;
     }
 
     private static boolean validAlias(String alias) {

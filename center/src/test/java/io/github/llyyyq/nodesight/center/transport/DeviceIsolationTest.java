@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.List;
 import java.util.concurrent.Executors;
 
 import static io.github.llyyyq.nodesight.center.device.HeartbeatStatus.ONLINE;
@@ -33,9 +34,11 @@ class DeviceIsolationTest {
              var server = DeviceServer.start(registry, tls.keyStore(), tls.password(), 0)) {
             var network = new Network(client, server.port());
             try (var a = network.connect(network.bind(registry.issue("same").code()));
-                 var b = network.connect(network.bind(registry.issue("same").code()))) {
+                 var b = network.connect(network.bind(registry.issue("same").code(), List.of("cpu", "memory")))) {
                 assertNotEquals(a.deviceId(), b.deviceId());
                 assertNotEquals(a.sessionId(), b.sessionId());
+                assertEquals("[\"cpu\"]", a.metricCapabilities().toString());
+                assertEquals("[\"cpu\",\"memory\"]", b.metricCapabilities().toString());
                 assertEquals(1, a.heartbeat("ACTIVE"));
                 assertEquals(1, b.heartbeat("ACTIVE"));
                 SECONDS.sleep(5);
@@ -75,6 +78,8 @@ class DeviceIsolationTest {
                     assertEquals(i + 1, history.get(i).sequence());
                     assertEquals(b.sessionId().toString(), history.get(i).sessionId());
                     assertEquals(i + 1.0, history.get(i).cpuPercent());
+                    assertEquals(100L, history.get(i).memory().totalBytes());
+                    assertEquals(99L - i, history.get(i).memory().availableBytes());
                 }
                 assertEquals(0, registry.cpu(a.deviceId()).dropped());
                 assertEquals(0, registry.cpu(b.deviceId()).dropped());
@@ -108,8 +113,10 @@ class DeviceIsolationTest {
                 checkOnline(registry);
             } else if (tick % 10 == 8) {
                 int seq = sent + 1;
-                var point = metric(c).put("sampledAt", Instant.now().toString()).put("sequence", seq);
-                point.withObject("/metrics").put("cpuPercent", seq);
+                var point = metric(c, "metric-v2-memory.json").put("sampledAt", Instant.now().toString())
+                        .put("sequence", seq);
+                point.withObject("/metrics").put("cpuPercent", seq)
+                        .put("memoryTotalBytes", 100).put("memoryAvailableBytes", 100 - seq);
                 times[sent] = send(c, point.toString(), seq, "ACCEPTED");
                 // 从客户端发送前到 ACK 后两条终端命令均返回，覆盖中心接收至可查的全部耗时。
                 var output = ConsoleProbe.query(registry, c.deviceId());
@@ -158,11 +165,14 @@ class DeviceIsolationTest {
     private static void checkVisible(String output, String id, String session, int seq, long elapsed) {
         assertTrue(elapsed >= 0 && elapsed <= LIMIT, "late point " + seq);
         String value = " cpuPercent=" + (double) seq + " ";
+        String memory = " memoryTotalBytes=100 memoryAvailableBytes=" + (100 - seq)
+                + " memoryUsedPercent=" + (double) seq + " memoryMissing=- ";
         assertTrue(output.lines().anyMatch(line -> line.startsWith("deviceId=" + id + " ")
                 && line.contains(" heartbeatStatus=ONLINE ") && line.contains(value)
-                && line.contains(" metricStatus=FRESH ")), "missing live value " + seq);
+                && line.contains(" metricStatus=FRESH ") && line.contains(memory)
+                && line.contains(" memoryStatus=FRESH ")), "missing live value " + seq);
         assertTrue(output.lines().anyMatch(line -> line.startsWith("sessionId=" + session + " sequence=" + seq + " ")
-                && line.contains(value)), "missing history point " + seq);
+                && line.contains(value) && line.contains(memory)), "missing history point " + seq);
     }
 
     private static String range(long[] times) {
@@ -178,11 +188,22 @@ class DeviceIsolationTest {
 
     @Test
     void d06VisibilityRequiresBothQueriesForTheRightDeviceWithinFiveSeconds() {
-        var live = "deviceId=b heartbeatStatus=ONLINE cpuPercent=1.0 metricStatus=FRESH droppedSamples=0\n";
-        var point = "sessionId=s sequence=1 cpuPercent=1.0 missing=-";
+        var memory = " memoryTotalBytes=100 memoryAvailableBytes=99 memoryUsedPercent=1.0 memoryMissing=- ";
+        var live = "deviceId=b heartbeatStatus=ONLINE cpuPercent=1.0 metricStatus=FRESH droppedSamples=0"
+                + memory + "memoryStatus=FRESH lastMemoryAt=now\n";
+        var point = "sessionId=s sequence=1 cpuPercent=1.0 missing=-" + memory + "memoryGap=false";
         checkVisible(live + point, "b", "s", 1, LIMIT);
+        assertThrows(AssertionError.class, () -> checkVisible(live.replace(memory, " ") + point, "b", "s", 1, 0));
+        assertThrows(AssertionError.class, () -> checkVisible(live + point.replace(memory, " "), "b", "s", 1, 0));
         assertThrows(AssertionError.class, () -> checkVisible(live + point, "b", "s", 1, LIMIT + 1));
         assertThrows(AssertionError.class, () -> checkVisible(live, "b", "s", 1, 0));
+        assertThrows(AssertionError.class, () -> checkVisible(point, "b", "s", 1, 0));
+        assertThrows(AssertionError.class, () -> checkVisible(live + point.replace("sequence=1", "sequence=2"),
+                "b", "s", 1, 0));
+        for (var field : List.of("metricStatus", "memoryStatus")) {
+            String stale = live.replace(field + "=FRESH", field + "=STALE");
+            assertThrows(AssertionError.class, () -> checkVisible(stale + point, "b", "s", 1, 0));
+        }
         assertThrows(AssertionError.class, () -> checkVisible(live + point, "a", "s", 1, 0));
         assertThrows(AssertionError.class, () -> checkVisible(live + point, "b", "old", 1, 0));
     }

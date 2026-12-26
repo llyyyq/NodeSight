@@ -535,6 +535,11 @@ class DeviceServerTest {
             return metricReply;
         }
 
+        @Override
+        public List<String> metricCapabilities(Session session) {
+            return List.of("cpu");
+        }
+
         volatile List<Permission> duringConnect = List.of();
         volatile Runnable close;
         volatile boolean fail;

@@ -1,6 +1,8 @@
 package io.github.llyyyq.nodesight.center.device;
 
+import io.github.llyyyq.nodesight.center.telemetry.CpuHistory;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+import io.github.llyyyq.nodesight.center.telemetry.Memory;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -34,13 +36,16 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
 
     private static final class Connection {
         private Permission permission;
+        private final List<String> metrics;
         private final Consumer<Permission> notify;
         private final Runnable close;
         private final DeviceSessions.Session session;
 
-        private Connection(DeviceSessions.Session session, State state, Runnable close, Consumer<Permission> notify) {
+        private Connection(DeviceSessions.Session session, DeviceStore.Authorization auth,
+                           Runnable close, Consumer<Permission> notify) {
             this.session = session;
-            this.permission = new Permission(state, 1);
+            this.permission = new Permission(auth.state(), 1);
+            this.metrics = auth.metrics();
             this.notify = notify;
             this.close = close;
         }
@@ -76,7 +81,10 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         try {
             sessions = new DeviceSessions(nanoTime, clock, store::saveHeartbeat);
             store.restore(sessions);
-            cpu = new CpuInbox(database, clock, nanoTime);
+            cpu = new CpuInbox(new CpuHistory(database, clock, point -> true), clock, nanoTime);
+        } catch (java.sql.SQLException failure) {
+            store.close();
+            throw new IllegalStateException("Metric storage unavailable", failure);
         } catch (RuntimeException failure) {
             store.close();
             throw failure;
@@ -140,7 +148,8 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         return changeState(deviceId, State.ACTIVE);
     }
 
-    public record CpuView(Double percent, Instant receivedAt, String status, long dropped) {}
+    public record CpuView(Double percent, Instant receivedAt, String status, long dropped,
+                          Memory memory, Instant lastMemoryAt, String memoryStatus) {}
 
     public synchronized CpuView cpu(String id) {
         return cpu.view(id, sessions.snapshot(id).status() == HeartbeatStatus.ONLINE);
@@ -154,7 +163,17 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     }
 
     @Override
+    public List<String> metricCapabilities(DeviceSessions.Session session) {
+        var current = connections.get(session.deviceId());
+        return current != null && current.session.equals(session) ? current.metrics : List.of();
+    }
+
+    @Override
     public CompletableFuture<MetricReply> metric(DeviceSessions.Session session, CpuSample sample, long nanos) {
+        var metrics = metricCapabilities(session);
+        if (!metrics.contains("cpu") || !sample.memory().equals(Memory.NONE) && !metrics.contains("memory")) {
+            return CompletableFuture.completedFuture(new MetricReply(MetricResult.REJECTED));
+        }
         return cpu.offer(session, sample, nanos);
     }
 
@@ -223,7 +242,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         return authenticate(deviceId, credential).isPresent();
     }
 
-    private Optional<State> authenticate(String id, String credential) {
+    private Optional<DeviceStore.Authorization> authenticate(String id, String credential) {
         if (closed || id == null || id.length() != 36 || credential == null || credential.length() != 43) {
             return Optional.empty();
         }
@@ -238,8 +257,8 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         DeviceSessions.Session session;
         Connection previous;
         synchronized (this) {
-            var state = authenticate(deviceId, credential);
-            if (state.isEmpty()) {
+            var auth = authenticate(deviceId, credential);
+            if (auth.isEmpty()) {
                 return Optional.empty();
             }
             previous = connections.get(deviceId);
@@ -247,8 +266,8 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                 stopMetrics(previous.session);
             }
             session = sessions.connect(deviceId);
-            connections.put(deviceId, new Connection(session, state.get(), closeConnection, notify));
-            cpu.attach(session, state.get() == State.ACTIVE);
+            connections.put(deviceId, new Connection(session, auth.get(), closeConnection, notify));
+            cpu.attach(session, auth.get().state() == State.ACTIVE);
         }
         closeConnection(previous);
         // 关闭旧连接期间可能再次发生换代、断开或撤销。

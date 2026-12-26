@@ -19,9 +19,7 @@ import java.util.function.Predicate;
 import java.util.function.BooleanSupplier;
 import java.util.concurrent.locks.Lock;
 
-public final class CpuHistory implements AutoCloseable {
-    public enum Result { STORED, DUPLICATE, CONFLICT, REPLAY, EXPIRED, DENIED }
-
+public final class CpuHistory implements MetricStore {
     private final Connection writer;
     private final Connection reader;
     private final Clock clock;
@@ -63,6 +61,9 @@ public final class CpuHistory implements AutoCloseable {
                 }
             }
             sql.execute("PRAGMA synchronous=FULL");
+        }
+        writer.setAutoCommit(false);
+        try (var sql = writer.createStatement()) {
             sql.execute("CREATE TABLE IF NOT EXISTS cpu_device(d INTEGER PRIMARY KEY, device TEXT UNIQUE NOT NULL)");
             sql.execute("""
                     CREATE TABLE IF NOT EXISTS cpu_session(
@@ -81,6 +82,12 @@ public final class CpuHistory implements AutoCloseable {
             if (number(writer, "SELECT count(*) FROM pragma_table_info('cpu_point') WHERE name='epoch'") == 0) {
                 sql.execute("ALTER TABLE cpu_point ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1 CHECK(epoch>0)");
             }
+            for (var column : List.of("memory_total INTEGER", "memory_available INTEGER", "memory_missing TEXT")) {
+                String name = column.substring(0, column.indexOf(' '));
+                if (number(writer, "SELECT count(*) FROM pragma_table_info('cpu_point') WHERE name=?", name) == 0) {
+                    sql.execute("ALTER TABLE cpu_point ADD COLUMN " + column);
+                }
+            }
             sql.execute("CREATE INDEX IF NOT EXISTS cpu_history ON cpu_point(d,seconds,nanos)");
             sql.execute("CREATE INDEX IF NOT EXISTS cpu_expiry ON cpu_point(seconds,nanos)");
             sql.execute("""
@@ -89,7 +96,12 @@ public final class CpuHistory implements AutoCloseable {
                         UPDATE cpu_session SET cleared=max(cleared,OLD.seq) WHERE s=OLD.s;
                     END
                     """);
+            writer.commit();
+        } catch (SQLException failure) {
+            writer.rollback();
+            throw failure;
         }
+        writer.setAutoCommit(true);
     }
 
     /** 单点立即提交。只有 COMMIT 成功后调用方才能得到结果。 */
@@ -165,9 +177,15 @@ public final class CpuHistory implements AutoCloseable {
         if (received.isBefore(cutoff())) {
             return Result.EXPIRED;
         }
-        if (update("INSERT INTO cpu_point(d,s,seq,sampled,seconds,nanos,value,missing,epoch) VALUES(?,?,?,?,?,?,?,?,?)",
+        var memory = point.memory();
+        if (update("""
+                INSERT INTO cpu_point(d,s,seq,sampled,seconds,nanos,value,missing,epoch,
+                    memory_total,memory_available,memory_missing) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
                 d, s, point.sequence(), point.sampledAt().toString(), received.getEpochSecond(), received.getNano(),
-                point.cpuPercent(), point.missing() == null ? null : point.missing().name(), point.epoch()) != 1) {
+                point.cpuPercent(), point.missing() == null ? null : point.missing().name(), point.epoch(),
+                memory.totalBytes(), memory.availableBytes(),
+                memory.missing() == null ? null : memory.missing().name()) != 1) {
             throw new SQLException("CPU point not inserted");
         }
         return Result.STORED;
@@ -284,10 +302,18 @@ public final class CpuHistory implements AutoCloseable {
 
     private static CpuSample read(ResultSet row, String device, String session) throws SQLException {
         String reason = row.getString("missing");
+        String missing = row.getString("memory_missing");
+        var memory = new Memory(nullableLong(row, "memory_total"), nullableLong(row, "memory_available"),
+                missing == null ? null : Memory.Missing.valueOf(missing));
         return new CpuSample(device, session, row.getLong("seq"), Instant.parse(row.getString("sampled")),
                 Instant.ofEpochSecond(row.getLong("seconds"), row.getInt("nanos")),
                 reason == null ? row.getDouble("value") : null,
-                reason == null ? null : CpuSample.Missing.valueOf(reason), row.getLong("epoch"));
+                reason == null ? null : CpuSample.Missing.valueOf(reason), row.getLong("epoch"), memory);
+    }
+
+    private static Long nullableLong(ResultSet row, String column) throws SQLException {
+        long value = row.getLong(column);
+        return row.wasNull() ? null : value;
     }
 
     private static void bind(PreparedStatement sql, Object... values) throws SQLException {

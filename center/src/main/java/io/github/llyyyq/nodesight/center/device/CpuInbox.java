@@ -4,10 +4,10 @@ import io.github.llyyyq.nodesight.center.device.DeviceAccess.MetricReply;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess.Permission;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess.State;
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
-import io.github.llyyyq.nodesight.center.telemetry.CpuHistory;
+import io.github.llyyyq.nodesight.center.telemetry.MetricStore;
+import io.github.llyyyq.nodesight.center.telemetry.Memory;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 
-import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
@@ -27,21 +27,25 @@ final class CpuInbox implements AutoCloseable {
 
     private record Reading(CpuSample point, long nanos) {}
 
+    private record Live(Reading latest, Reading cpu, Reading memory) {
+        static final Live EMPTY = new Live(null, null, null);
+    }
+
     private static final class Lane {
         final ReentrantLock commit = new ReentrantLock();
         final ArrayDeque<Job> waiting = new ArrayDeque<>();
         volatile Permit permit;
         int pending;
         long dropped;
-        long highest;
-        volatile Reading valid;
+        volatile Live live = Live.EMPTY;
 
         void publish(Job job) {
-            if (job.sample().sequence() > highest) {
-                highest = job.sample().sequence();
-                if (job.sample().cpuPercent() != null) {
-                    valid = new Reading(job.sample(), job.nanos());
-                }
+            var before = live;
+            var point = job.sample();
+            if (before.latest() == null || point.sequence() > before.latest().point().sequence()) {
+                var reading = new Reading(point, job.nanos());
+                live = new Live(reading, point.cpuPercent() == null ? before.cpu() : reading,
+                        point.memory().availableBytes() == null ? before.memory() : reading);
             }
         }
     }
@@ -50,21 +54,18 @@ final class CpuInbox implements AutoCloseable {
     private final ArrayDeque<Lane> ready = new ArrayDeque<>();
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().name("cpu-writer").factory());
-    private final CpuHistory history;
+    private final MetricStore history;
     private final Clock clock;
     private final LongSupplier nanoTime;
     private boolean running;
     private volatile boolean authorizing;
     private boolean closed;
 
-    CpuInbox(Path database, Clock clock, LongSupplier nanoTime) {
+    // 接管存储所有权，停止工作线程后关闭一次。
+    CpuInbox(MetricStore history, Clock clock, LongSupplier nanoTime) {
         this.clock = clock;
         this.nanoTime = nanoTime;
-        try {
-            history = new CpuHistory(database, clock, point -> true);
-        } catch (SQLException failure) {
-            throw new IllegalStateException("CPU storage unavailable", failure);
-        }
+        this.history = history;
         worker.scheduleWithFixedDelay(this::clean, 10, 10, TimeUnit.SECONDS);
     }
 
@@ -102,8 +103,7 @@ final class CpuInbox implements AutoCloseable {
         lane.commit.lock();
         try {
             lane.permit = new Permit(session, new Permission(active ? State.ACTIVE : State.PAUSED, 1));
-            lane.valid = null;
-            lane.highest = 0;
+            lane.live = Live.EMPTY;
         } finally {
             lane.commit.unlock();
         }
@@ -240,23 +240,35 @@ final class CpuInbox implements AutoCloseable {
 
     DeviceRegistry.CpuView view(String id, boolean online) {
         var lane = lanes.get(id);
-        if (lane == null) {
-            return new DeviceRegistry.CpuView(null, null, "MISSING", 0);
-        }
         long dropped;
         synchronized (this) {
-            dropped = lane.dropped;
+            dropped = lane == null ? 0 : lane.dropped;
         }
-        var permit = lane.permit;
-        var valid = lane.valid;
-        if (permit == null || valid == null || valid.point().receivedAt().isBefore(clock.instant().minusSeconds(86400))) {
-            return new DeviceRegistry.CpuView(null, null, "MISSING", dropped);
+        var permit = lane == null ? null : lane.permit;
+        var live = permit == null ? Live.EMPTY : lane.live;
+        var cutoff = clock.instant().minusSeconds(86400);
+        var cpu = retained(live.cpu(), cutoff);
+        var memory = retained(live.memory(), cutoff);
+        var latest = retained(live.latest(), cutoff);
+        long now = nanoTime.getAsLong();
+        return new DeviceRegistry.CpuView(cpu == null ? null : cpu.point().cpuPercent(),
+                cpu == null ? null : cpu.point().receivedAt(), status(cpu, permit, online, now), dropped,
+                latest == null ? Memory.NONE : latest.point().memory(),
+                memory == null ? null : memory.point().receivedAt(), status(memory, permit, online, now));
+    }
+
+    private static Reading retained(Reading reading, java.time.Instant cutoff) {
+        return reading == null || reading.point().receivedAt().isBefore(cutoff) ? null : reading;
+    }
+
+    private static String status(Reading valid, Permit permit, boolean online, long now) {
+        if (valid == null) {
+            return "MISSING";
         }
         boolean stale = !online || permit.permission().state() != State.ACTIVE
                 || valid.point().epoch() != permit.permission().epoch()
-                || nanoTime.getAsLong() - valid.nanos() > Duration.ofSeconds(15).toNanos();
-        return new DeviceRegistry.CpuView(valid.point().cpuPercent(), valid.point().receivedAt(),
-                stale ? "STALE" : "FRESH", dropped);
+                || now - valid.nanos() > Duration.ofSeconds(15).toNanos();
+        return stale ? "STALE" : "FRESH";
     }
 
     List<CpuSample> history(String id, int minutes) {
@@ -272,6 +284,9 @@ final class CpuInbox implements AutoCloseable {
     public void close() {
         var abandoned = new ArrayDeque<Job>();
         synchronized (this) {
+            if (closed) {
+                return;
+            }
             closed = true;
             for (var lane : ready) {
                 abandoned.addAll(lane.waiting);
