@@ -29,6 +29,8 @@ final class ReportSession implements AutoCloseable {
     private long sequence;
     private long nextBeat;
     private long nextSample;
+    private long coreReadyAt;
+    private boolean cadenceStarted;
     private long retryAt;
     private boolean waiting;
     private boolean active;
@@ -105,6 +107,7 @@ final class ReportSession implements AutoCloseable {
             }
             nextSample = now + PERIOD;
             batch = new Batch(now, clock);
+            cadenceStarted = true;
         }
         if (!batch.ready(now)) {
             return null;
@@ -127,7 +130,7 @@ final class ReportSession implements AutoCloseable {
         }
         if (round.timely() != null) {
             baseline = false;
-            nextSample = round.finished + PERIOD;
+            coreInterval(round.finished);
             round = null;
         } else if (round.expired(now)) {
             retryAt = round.start + PERIOD;
@@ -136,9 +139,18 @@ final class ReportSession implements AutoCloseable {
         }
     }
 
+    private void coreInterval(long finished) {
+        coreReadyAt = finished + PERIOD;
+        // 首轮等待完整区间。已有独立路在采样时，重建基准只限制核心路。
+        if (!cadenceStarted || (!disk && !tcp)) {
+            nextSample = coreReadyAt;
+        }
+    }
+
     // 会话及授权切换均丢弃整个批次，迟到任务只持有各自的结果槽。
     private final class Batch {
         final long start;
+        final boolean coreDue;
         final Instant time = Instant.now();
         private SamplingLane.Round<SamplingLane.Result> core;
         private SamplingLane.Round<DiskSampler.Sample> volume;
@@ -146,6 +158,7 @@ final class ReportSession implements AutoCloseable {
 
         Batch(long start, LongSupplier clock) {
             this.start = start;
+            coreDue = !baseline && start - coreReadyAt >= 0;
             try {
                 launch(start, clock);
             } catch (RuntimeException | Error failure) {
@@ -155,7 +168,9 @@ final class ReportSession implements AutoCloseable {
         }
 
         private void launch(long start, LongSupplier clock) {
-            core = baseline ? null : lane.start(start, clock, false, memory, network);
+            if (coreDue) {
+                core = lane.start(start, clock, false, memory, network);
+            }
             volume = disk ? lane.disk(start, clock) : null;
             connections = tcp ? lane.tcp(start, clock) : null;
         }
@@ -170,11 +185,11 @@ final class ReportSession implements AutoCloseable {
 
         HostSample collect(long now) {
             var result = core == null ? null : core.timely();
-            if (result == null && !baseline) {
+            if (result == null && coreDue) {
                 baseline = true;
                 retryAt = now;
             } else if (result != null && result.cpu() == CpuSampler.Missing.BASELINE) {
-                nextSample = core.finished + PERIOD;
+                coreInterval(core.finished);
             }
             var capacity = volume == null ? null : volume.timely();
             var count = connections == null ? null : connections.timely();
@@ -267,6 +282,7 @@ final class ReportSession implements AutoCloseable {
         active = confirmed && next.equals("ACTIVE");
         discard();
         baseline = active;
+        cadenceStarted = false;
         if (active) {
             long start = now.getAsLong();
             retryAt = start;
