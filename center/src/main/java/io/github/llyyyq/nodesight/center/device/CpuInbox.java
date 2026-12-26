@@ -1,6 +1,8 @@
 package io.github.llyyyq.nodesight.center.device;
 
-import io.github.llyyyq.nodesight.center.device.DeviceAccess.MetricResult;
+import io.github.llyyyq.nodesight.center.device.DeviceAccess.MetricReply;
+import io.github.llyyyq.nodesight.center.device.DeviceAccess.Permission;
+import io.github.llyyyq.nodesight.center.device.DeviceAccess.State;
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
 import io.github.llyyyq.nodesight.center.telemetry.CpuHistory;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
@@ -13,14 +15,15 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.concurrent.*;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 import static io.github.llyyyq.nodesight.center.device.DeviceAccess.MetricResult.*;
 
 final class CpuInbox implements AutoCloseable {
     // 每次权限变化都更换对象，即使暂停恢复后的会话编号不变。
-    private record Permit(Session session, boolean active) {}
-    private record Job(Permit permit, CpuSample sample, long nanos, CompletableFuture<MetricResult> reply) {}
+    private record Permit(Session session, Permission permission) {}
+    private record Job(Permit permit, CpuSample sample, long nanos, CompletableFuture<MetricReply> reply) {}
 
     private record Reading(CpuSample point, long nanos) {}
 
@@ -98,7 +101,7 @@ final class CpuInbox implements AutoCloseable {
         var lane = lanes.computeIfAbsent(session.deviceId(), id -> new Lane());
         lane.commit.lock();
         try {
-            lane.permit = new Permit(session, active);
+            lane.permit = new Permit(session, new Permission(active ? State.ACTIVE : State.PAUSED, 1));
             lane.valid = null;
             lane.highest = 0;
         } finally {
@@ -106,47 +109,64 @@ final class CpuInbox implements AutoCloseable {
         }
     }
 
-    void change(String id, Session departing, boolean active) {
+    // 与提交终检共用设备锁。写线程在 SQLite 事务内只 tryLock，不能反向等待此处落库。
+    boolean change(String id, Session departing, Permission next, BooleanSupplier persist) {
         var lane = lanes.get(id);
         if (lane == null) {
-            return;
+            return persist.getAsBoolean();
         }
         lane.commit.lock();
         try {
+            if (!persist.getAsBoolean()) {
+                return false;
+            }
             var prior = lane.permit;
             if (prior != null && (departing == null || departing.equals(prior.session()))) {
                 synchronized (this) {
-                    lane.permit = departing == null ? new Permit(prior.session(), active) : null;
+                    lane.permit = next == null ? null : new Permit(prior.session(), next);
                     if (!lane.waiting.isEmpty()) {
                         ready.remove(lane);
                         var cancelled = List.copyOf(lane.waiting);
                         lane.pending -= cancelled.size();
                         lane.waiting.clear();
-                        var status = departing == null ? PAUSED : REJECTED;
-                        worker.execute(() -> cancelled.forEach(job -> job.reply().complete(status)));
+                        var reply = refusal(lane.permit);
+                        worker.execute(() -> cancelled.forEach(job -> job.reply().complete(reply)));
                     }
                 }
             }
+            return true;
         } finally {
             lane.commit.unlock();
         }
     }
 
-    synchronized CompletableFuture<MetricResult> offer(Session session, CpuSample point, long nanos) {
+    private static MetricReply refusal(Permit current) {
+        if (current == null) {
+            return new MetricReply(REJECTED);
+        }
+        var permission = current.permission();
+        return new MetricReply(permission.state() == State.PAUSED ? PAUSED : PERMIT_EXPIRED, permission);
+    }
+
+    synchronized CompletableFuture<MetricReply> offer(Session session, CpuSample point, long nanos) {
         var lane = lanes.get(session.deviceId());
         var permit = lane == null ? null : lane.permit;
         if (closed || permit == null || !session.equals(permit.session())
                 || !session.deviceId().equals(point.deviceId()) || !session.sessionId().toString().equals(point.sessionId())) {
-            return CompletableFuture.completedFuture(REJECTED);
+            return CompletableFuture.completedFuture(new MetricReply(REJECTED));
         }
-        if (!permit.active()) {
-            return CompletableFuture.completedFuture(PAUSED);
+        var permission = permit.permission();
+        if (point.epoch() > permission.epoch()) {
+            return CompletableFuture.completedFuture(new MetricReply(REJECTED));
+        }
+        if (permission.state() == State.PAUSED || point.epoch() != permission.epoch()) {
+            return CompletableFuture.completedFuture(refusal(permit));
         }
         if (lane.pending >= 8) {
             lane.dropped++;
-            return CompletableFuture.completedFuture(BUSY);
+            return CompletableFuture.completedFuture(new MetricReply(BUSY));
         }
-        var reply = new CompletableFuture<MetricResult>();
+        var reply = new CompletableFuture<MetricReply>();
         if (lane.waiting.isEmpty()) {
             ready.addLast(lane);
         }
@@ -188,24 +208,33 @@ final class CpuInbox implements AutoCloseable {
         }
     }
 
-    private MetricResult write(Lane lane, Job job) {
+    private MetricReply write(Lane lane, Job job) {
         var point = job.sample();
         try {
             if (lane.permit == job.permit()) {
                 var result = history.append(point, lane.commit, () -> lane.permit == job.permit(),
                         () -> lane.publish(job));
                 switch (result) {
-                    case STORED -> { return ACCEPTED; }
-                    case DUPLICATE -> { return DUPLICATE; }
-                    case CONFLICT -> { return CONFLICT; }
-                    case EXPIRED, REPLAY -> { return STALE_EXPIRED; }
+                    case STORED -> { return new MetricReply(ACCEPTED); }
+                    case DUPLICATE -> { return new MetricReply(DUPLICATE); }
+                    case CONFLICT -> { return new MetricReply(CONFLICT); }
+                    case EXPIRED, REPLAY -> { return new MetricReply(STALE_EXPIRED); }
                     case DENIED -> { /* 根据当前会话区分暂停与连接失效。 */ }
                 }
             }
-            var current = lane.permit;
-            return current != null && current.session().equals(job.permit().session()) ? PAUSED : REJECTED;
+            // 此时已退出 SQLite 事务。等并发权限操作结束后再取一次拒收快照。
+            lane.commit.lock();
+            try {
+                var current = lane.permit;
+                if (current == job.permit()) {
+                    return new MetricReply(STORAGE_ERROR);
+                }
+                return refusal(current != null && current.session().equals(job.permit().session()) ? current : null);
+            } finally {
+                lane.commit.unlock();
+            }
         } catch (SQLException | RuntimeException failure) {
-            return STORAGE_ERROR;
+            return new MetricReply(STORAGE_ERROR);
         }
     }
 
@@ -223,7 +252,8 @@ final class CpuInbox implements AutoCloseable {
         if (permit == null || valid == null || valid.point().receivedAt().isBefore(clock.instant().minusSeconds(86400))) {
             return new DeviceRegistry.CpuView(null, null, "MISSING", dropped);
         }
-        boolean stale = !online || !permit.active()
+        boolean stale = !online || permit.permission().state() != State.ACTIVE
+                || valid.point().epoch() != permit.permission().epoch()
                 || nanoTime.getAsLong() - valid.nanos() > Duration.ofSeconds(15).toNanos();
         return new DeviceRegistry.CpuView(valid.point().cpuPercent(), valid.point().receivedAt(),
                 stale ? "STALE" : "FRESH", dropped);
@@ -248,7 +278,7 @@ final class CpuInbox implements AutoCloseable {
             }
             ready.clear();
         }
-        abandoned.forEach(job -> job.reply().complete(REJECTED));
+        abandoned.forEach(job -> job.reply().complete(new MetricReply(REJECTED)));
         worker.close();
         try {
             history.close();

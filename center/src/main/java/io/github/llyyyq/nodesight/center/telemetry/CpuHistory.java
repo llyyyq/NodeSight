@@ -77,6 +77,10 @@ public final class CpuHistory implements AutoCloseable {
                         value REAL, missing TEXT, CHECK ((value IS NULL) != (missing IS NULL)),
                         UNIQUE(d,s,seq))
                     """);
+            // 旧版样本没有授权编号，按原会话的初始代次保留，不改变唯一键。
+            if (number(writer, "SELECT count(*) FROM pragma_table_info('cpu_point') WHERE name='epoch'") == 0) {
+                sql.execute("ALTER TABLE cpu_point ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1 CHECK(epoch>0)");
+            }
             sql.execute("CREATE INDEX IF NOT EXISTS cpu_history ON cpu_point(d,seconds,nanos)");
             sql.execute("CREATE INDEX IF NOT EXISTS cpu_expiry ON cpu_point(seconds,nanos)");
             sql.execute("""
@@ -161,9 +165,9 @@ public final class CpuHistory implements AutoCloseable {
         if (received.isBefore(cutoff())) {
             return Result.EXPIRED;
         }
-        if (update("INSERT INTO cpu_point(d,s,seq,sampled,seconds,nanos,value,missing) VALUES(?,?,?,?,?,?,?,?)",
+        if (update("INSERT INTO cpu_point(d,s,seq,sampled,seconds,nanos,value,missing,epoch) VALUES(?,?,?,?,?,?,?,?,?)",
                 d, s, point.sequence(), point.sampledAt().toString(), received.getEpochSecond(), received.getNano(),
-                point.cpuPercent(), point.missing() == null ? null : point.missing().name()) != 1) {
+                point.cpuPercent(), point.missing() == null ? null : point.missing().name(), point.epoch()) != 1) {
             throw new SQLException("CPU point not inserted");
         }
         return Result.STORED;
@@ -283,7 +287,7 @@ public final class CpuHistory implements AutoCloseable {
         return new CpuSample(device, session, row.getLong("seq"), Instant.parse(row.getString("sampled")),
                 Instant.ofEpochSecond(row.getLong("seconds"), row.getInt("nanos")),
                 reason == null ? row.getDouble("value") : null,
-                reason == null ? null : CpuSample.Missing.valueOf(reason));
+                reason == null ? null : CpuSample.Missing.valueOf(reason), row.getLong("epoch"));
     }
 
     private static void bind(PreparedStatement sql, Object... values) throws SQLException {

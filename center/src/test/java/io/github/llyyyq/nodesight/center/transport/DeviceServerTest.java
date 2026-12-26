@@ -166,6 +166,22 @@ class DeviceServerTest {
     }
 
     @Test
+    void d04ConnectedPrecedesCoalescedStateEvenWhenCallbacksArriveOutOfOrder() throws Exception {
+        var paused = new DeviceAccess.Permission(DeviceAccess.State.PAUSED, 2);
+        var resumed = new DeviceAccess.Permission(DeviceAccess.State.ACTIVE, 3);
+        access.duringConnect = List.of(paused, resumed, paused);
+        var peer = connected();
+        var push = peer.read();
+        assertEquals("deviceState", push.path("type").asText());
+        assertEquals(access.current.sessionId().toString(), push.path("sessionId").asText());
+        assertEquals("ACTIVE", push.path("state").asText());
+        assertEquals(3, push.path("epoch").asLong());
+        assertTrue(access.beats.isEmpty());
+        peer.send(heartbeat(access.current));
+        assertEquals("heartbeatAck", peer.read().path("type").asText());
+    }
+
+    @Test
     void d03ReplacementHasItsOwnCloseCallbackAndHandle() throws Exception {
         var first = connected();
         var original = access.current;
@@ -196,7 +212,7 @@ class DeviceServerTest {
         var peer = connected();
         access.state = DeviceAccess.State.PAUSED;
         peer.send(heartbeat(access.current));
-        assertEquals(JSON.readTree("{\"type\":\"heartbeatAck\",\"state\":\"PAUSED\"}"), peer.read());
+        assertEquals(JSON.readTree("{\"type\":\"heartbeatAck\",\"state\":\"PAUSED\",\"epoch\":1}"), peer.read());
         access.state = DeviceAccess.State.REVOKED;
         peer.send(heartbeat(access.current));
         peer.expectClosed(1008);
@@ -223,10 +239,12 @@ class DeviceServerTest {
         for (boolean async : List.of(false, true)) {
             var peer = connected();
             var session = access.current;
-            var completion = new CompletableFuture<DeviceAccess.MetricResult>();
+            peer.send(heartbeat(session));
+            assertEquals(1, peer.read().path("epoch").asLong());
+            var completion = new CompletableFuture<DeviceAccess.MetricReply>();
             access.metricReply = async ? completion : null;
             peer.send("""
-                    {"type":"metric.sample","version":1,"deviceId":"device","sessionId":"%s","sequence":1,
+                    {"type":"metric.sample","version":2,"epoch":1,"deviceId":"device","sessionId":"%s","sequence":1,
                      "sampledAt":"2026-01-01T00:00:00Z","metrics":{"cpuPercent":0}}
                     """.formatted(session.sessionId()));
             assertSame(session, access.metrics.poll(5, TimeUnit.SECONDS));
@@ -506,10 +524,10 @@ class DeviceServerTest {
         volatile State state = State.ACTIVE;
         volatile Session current;
         final BlockingQueue<Session> metrics = new LinkedBlockingQueue<>();
-        volatile CompletableFuture<MetricResult> metricReply;
+        volatile CompletableFuture<MetricReply> metricReply;
 
         @Override
-        public CompletableFuture<MetricResult> metric(Session session, CpuSample sample, long nanos) {
+        public CompletableFuture<MetricReply> metric(Session session, CpuSample sample, long nanos) {
             metrics.add(session);
             if (metricReply == null) {
                 throw new IllegalArgumentException();
@@ -517,6 +535,7 @@ class DeviceServerTest {
             return metricReply;
         }
 
+        volatile List<Permission> duringConnect = List.of();
         volatile Runnable close;
         volatile boolean fail;
         volatile boolean denyConnect;
@@ -549,13 +568,16 @@ class DeviceServerTest {
         }
 
         @Override
-        public Optional<Session> connect(String id, String token, Runnable closeConnection) {
+        public Optional<Session> connect(String id, String token, Runnable closeConnection, Consumer<Permission> notify) {
             if (denyConnect || !"device".equals(id) || !"test-token".equals(token)) {
                 return Optional.empty();
             }
             close = closeConnection;
             var session = new Session(id, UUID.randomUUID());
             current = session;
+            for (var permission : duringConnect) {
+                notify.accept(permission);
+            }
             beforeReturn.accept(session);
             return Optional.of(session);
         }
@@ -566,12 +588,12 @@ class DeviceServerTest {
         }
 
         @Override
-        public Optional<State> heartbeat(Session session, Instant receivedAt, long receivedNanos) {
+        public Optional<Permission> heartbeatPermission(Session session, Instant receivedAt, long receivedNanos) {
             this.receivedAt = receivedAt;
             this.receivedNanos = receivedNanos;
             beats.add(session);
             onHeartbeat.run();
-            return session == current ? Optional.of(state) : Optional.empty();
+            return session == current ? Optional.of(new Permission(state, 1)) : Optional.empty();
         }
 
         @Override

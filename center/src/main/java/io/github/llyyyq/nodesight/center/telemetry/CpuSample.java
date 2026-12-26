@@ -4,11 +4,16 @@ import java.time.Instant;
 import java.util.Objects;
 
 public record CpuSample(String deviceId, String sessionId, long sequence, Instant sampledAt,
-                        Instant receivedAt, Double cpuPercent, Missing missing) {
+                        Instant receivedAt, Double cpuPercent, Missing missing, long epoch) {
+    public CpuSample(String deviceId, String sessionId, long sequence, Instant sampledAt,
+                     Instant receivedAt, Double cpuPercent, Missing missing) {
+        this(deviceId, sessionId, sequence, sampledAt, receivedAt, cpuPercent, missing, 1);
+    }
+
     public enum Missing { NO_INTERVAL, PERMISSION_DENIED, UNAVAILABLE }
 
     public CpuSample {
-        if (deviceId == null || deviceId.isBlank() || sessionId == null || sessionId.isBlank() || sequence <= 0) {
+        if (deviceId == null || deviceId.isBlank() || sessionId == null || sessionId.isBlank() || sequence <= 0 || epoch <= 0) {
             throw new IllegalArgumentException("Invalid CPU sample identity");
         }
         Objects.requireNonNull(sampledAt);
@@ -32,7 +37,7 @@ public record CpuSample(String deviceId, String sessionId, long sequence, Instan
     }
 
     boolean samePayload(CpuSample other) {
-        return sampledAt.equals(other.sampledAt) && Objects.equals(cpuPercent, other.cpuPercent)
+        return epoch == other.epoch && sampledAt.equals(other.sampledAt) && Objects.equals(cpuPercent, other.cpuPercent)
                 && missing == other.missing;
     }
 }

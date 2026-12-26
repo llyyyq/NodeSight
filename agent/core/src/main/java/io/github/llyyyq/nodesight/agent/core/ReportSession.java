@@ -1,11 +1,14 @@
 package io.github.llyyyq.nodesight.agent.core;
 
+import com.fasterxml.jackson.databind.JsonNode;
+
 import java.io.IOException;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import static io.github.llyyyq.nodesight.agent.core.Protocol.*;
 
@@ -21,6 +24,9 @@ final class ReportSession {
     private long nextSample;
     private boolean waiting;
     private boolean active;
+    private boolean confirmed;
+    private long epoch;
+    private String state;
 
     ReportSession(String device, String welcome, CpuSampler sampler, long now) throws IOException {
         var node = parse(welcome);
@@ -52,27 +58,20 @@ final class ReportSession {
         nextSample = now + PERIOD;
         var value = sampler.sample();
         pending.add(++sequence);
-        return metric(device, session, sequence, Instant.now(), value).toString();
+        return metric(device, session, epoch, sequence, Instant.now(), value).toString();
     }
 
-    void receive(String text, long now) throws IOException {
+    void receive(String text, LongSupplier now) throws IOException {
         var node = parse(text);
         switch (field(node, "type")) {
             case "heartbeatAck" -> {
                 require(waiting);
                 waiting = false;
-                switch (field(node, "state")) {
-                    case "ACTIVE" -> {
-                        if (!active) {
-                            sampler.reset();
-                            sampler.sample();
-                            nextSample = now + PERIOD;
-                            active = true;
-                        }
-                    }
-                    case "PAUSED" -> pause();
-                    default -> throw new IOException();
-                }
+                permission(node, true, now);
+            }
+            case "deviceState" -> {
+                require(session.equals(field(node, "sessionId")));
+                permission(node, false, now);
             }
             case "metricAck" -> {
                 var number = node.path("sequence");
@@ -80,7 +79,11 @@ final class ReportSession {
                         && number.canConvertToLong() && pending.remove(number.longValue()));
                 String status = field(node, "status");
                 switch (status) {
-                    case "PAUSED" -> pause();
+                    case "PAUSED", "PERMIT_EXPIRED" -> {
+                        String expected = status.equals("PAUSED") ? "PAUSED" : "ACTIVE";
+                        require(expected.equals(field(node, "state")));
+                        permission(node, false, now);
+                    }
                     case "ACCEPTED", "DUPLICATE", "STALE_EXPIRED", "BUSY" -> { }
                     case "CONFLICT", "STORAGE_ERROR" -> System.err.println("CPU " + status);
                     default -> throw new IOException();
@@ -90,8 +93,27 @@ final class ReportSession {
         }
     }
 
-    private void pause() {
-        active = false;
+    private void permission(JsonNode node, boolean heartbeat, LongSupplier now) throws IOException {
+        long incoming = Protocol.epoch(node);
+        String next = field(node, "state");
+        require(next.equals("ACTIVE") || next.equals("PAUSED"));
+        if (incoming < epoch) {
+            return;
+        }
+        if (incoming == epoch) {
+            require(next.equals(state));
+            if (confirmed || !heartbeat) {
+                return;
+            }
+        }
+        epoch = incoming;
+        state = next;
+        confirmed |= heartbeat;
+        active = confirmed && next.equals("ACTIVE");
         sampler.reset();
+        if (active) {
+            sampler.sample();
+            nextSample = now.getAsLong() + PERIOD;
+        }
     }
 }

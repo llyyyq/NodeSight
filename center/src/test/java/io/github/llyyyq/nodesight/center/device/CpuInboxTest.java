@@ -57,8 +57,8 @@ class CpuInboxTest {
             var ok = inbox.offer(b, point(b, 2), 2);
             assertFalse(inserting.await(100, TimeUnit.MILLISECONDS));
             inbox.authorizing(false);
-            assertEquals(STORAGE_ERROR, failed.get(3, TimeUnit.SECONDS));
-            assertEquals(ACCEPTED, ok.get(3, TimeUnit.SECONDS));
+            assertEquals(STORAGE_ERROR, failed.get(3, TimeUnit.SECONDS).status());
+            assertEquals(ACCEPTED, ok.get(3, TimeUnit.SECONDS).status());
             assertNull(inbox.view("a", true).percent());
             assertTrue(inbox.history("a", 15).isEmpty());
             assertEquals(1, inbox.history("b", 15).size());
@@ -80,21 +80,22 @@ class CpuInboxTest {
             var other = inbox.offer(b, point(b, 1), 2);
             try {
                 assertFalse(first.isDone());
-                inbox.change("a", null, false);
-                inbox.change("a", null, true);
+                inbox.change("a", null, new DeviceAccess.Permission(DeviceAccess.State.PAUSED, 2), () -> true);
+                inbox.change("a", null, new DeviceAccess.Permission(DeviceAccess.State.ACTIVE, 3), () -> true);
             } finally {
                 release.countDown();
             }
-            assertEquals(PAUSED, first.get(3, TimeUnit.SECONDS));
-            assertEquals(PAUSED, queued.get(3, TimeUnit.SECONDS));
-            assertEquals(ACCEPTED, other.get(3, TimeUnit.SECONDS));
+            assertEquals(PERMIT_EXPIRED, first.get(3, TimeUnit.SECONDS).status());
+            assertEquals(PAUSED, queued.get(3, TimeUnit.SECONDS).status());
+            assertEquals(ACCEPTED, other.get(3, TimeUnit.SECONDS).status());
             assertTrue(inbox.history("a", 15).isEmpty());
             assertNull(inbox.view("a", true).percent());
             assertEquals(1, inbox.history("b", 15).size());
-            assertEquals(ACCEPTED, inbox.offer(a, point(a, 3), 3).get(3, TimeUnit.SECONDS));
-            inbox.change("a", a, false);
-            assertEquals(REJECTED, inbox.offer(a, point(a, 4), 4).join());
-            assertEquals(java.util.List.of(point(a, 3)), inbox.history("a", 15));
+            var resumed = new CpuSample("a", a.sessionId().toString(), 3, now, now, 10d, null, 3);
+            assertEquals(ACCEPTED, inbox.offer(a, resumed, 3).get(3, TimeUnit.SECONDS).status());
+            inbox.change("a", a, null, () -> true);
+            assertEquals(REJECTED, inbox.offer(a, point(a, 4), 4).join().status());
+            assertEquals(java.util.List.of(resumed), inbox.history("a", 15));
         }
     }
 
@@ -106,14 +107,14 @@ class CpuInboxTest {
             assertTrue(inserting.await(3, TimeUnit.SECONDS));
             var next = new Session("a", UUID.randomUUID());
             try {
-                inbox.change("a", a, false);
+                inbox.change("a", a, null, () -> true);
                 inbox.attach(next, true);
-                inbox.change("a", a, false);
+                inbox.change("a", a, null, () -> true);
             } finally {
                 release.countDown();
             }
-            assertEquals(REJECTED, pending.get(3, TimeUnit.SECONDS));
-            assertEquals(ACCEPTED, inbox.offer(next, point(next, 1), 1).get(3, TimeUnit.SECONDS));
+            assertEquals(REJECTED, pending.get(3, TimeUnit.SECONDS).status());
+            assertEquals(ACCEPTED, inbox.offer(next, point(next, 1), 1).get(3, TimeUnit.SECONDS).status());
             assertEquals(java.util.List.of(point(next, 1)), inbox.history("a", 15));
         }
     }

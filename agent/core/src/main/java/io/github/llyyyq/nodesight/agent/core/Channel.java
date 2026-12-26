@@ -30,18 +30,22 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler) {
                 var session = new ReportSession(binding.deviceId(), welcome, sampler, System.nanoTime());
                 long connected = System.nanoTime();
                 while (true) {
+                    inbox.drain(session);
                     String message = session.next(System.nanoTime());
                     if (message != null) {
                         socket.sendText(message, true).get(3, TimeUnit.SECONDS);
                     }
                     String event = inbox.read(session.delay(System.nanoTime()));
                     if (event != null) {
-                        session.receive(event, System.nanoTime());
+                        session.receive(event, System::nanoTime);
                     }
                     if (System.nanoTime() - connected >= TimeUnit.SECONDS.toNanos(30)) {
                         backoff = 1000;
                     }
                 }
+            } catch (Protocol.Incompatible incompatible) {
+                System.err.println("中心协议版本不兼容，请核对中心和采集端版本。");
+                throw incompatible;
             } catch (ExecutionException error) {
                 if (error.getCause() instanceof WebSocketHandshakeException handshake
                         && handshake.getResponse().statusCode() == 401) {
@@ -77,6 +81,14 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler) {
                 throw new IOException();
             }
             return text;
+        }
+
+        void drain(ReportSession session) throws IOException, InterruptedException {
+            // 只处理当前批次，持续入站不能饿死心跳。
+            int ready = events.size();
+            for (int i = 0; i < ready; i++) {
+                session.receive(read(0), System::nanoTime);
+            }
         }
 
         boolean denied() {

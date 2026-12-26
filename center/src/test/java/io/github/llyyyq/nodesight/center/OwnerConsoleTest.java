@@ -36,6 +36,29 @@ class OwnerConsoleTest {
     }
 
     @Test
+    void cpuHistoryShowsShortPauseAsGapAfterRestart() throws Exception {
+        String id;
+        try (var registry = open()) {
+            var device = registry.bind(registry.issue("one").code(), "linux", List.of("cpu")).orElseThrow();
+            id = device.deviceId();
+            var session = registry.connect(id, device.credential(), () -> {}).orElseThrow();
+            registry.heartbeat(session);
+            var now = java.time.Instant.now();
+            registry.metric(session, new CpuSample(id, session.sessionId().toString(), 1,
+                    now, now.minusSeconds(1), 0d, null, 1), System.nanoTime()).get();
+            assertTrue(registry.pause(id));
+            assertTrue(registry.resume(id));
+            registry.metric(session, new CpuSample(id, session.sessionId().toString(), 2,
+                    now, now, 20d, null, 3), System.nanoTime()).get();
+        }
+        try (var registry = open()) {
+            var lines = commands(registry, "history " + id);
+            assertTrue(lines.contains("cpuPercent=0.0 missing=- skew=false gap=false"));
+            assertTrue(lines.contains("cpuPercent=20.0 missing=- skew=false gap=true"));
+        }
+    }
+
+    @Test
     void cpuHistoryShowsReceiptSkewMissingAndReconnectGap() throws Exception {
         try (var registry = open()) {
             var device = registry.bind(registry.issue("one").code(), "linux", List.of("cpu")).orElseThrow();

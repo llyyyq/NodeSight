@@ -126,6 +126,7 @@ class DeviceAccessIntegrationTest {
             assertNotEquals(original.sessionId(), replacement.sessionId());
             replacement.heartbeat("ACTIVE");
             assertTrue(registry.pause(device.deviceId()));
+            replacement.state("PAUSED", 2);
             replacement.heartbeat("PAUSED");
 
             var retiring = network.connect(revoked);
@@ -143,6 +144,7 @@ class DeviceAccessIntegrationTest {
             var live = network.connect(device);
             live.heartbeat("PAUSED");
             assertTrue(registry.resume(device.deviceId()));
+            live.state("ACTIVE", 2);
             live.heartbeat("ACTIVE");
         }
     }
@@ -317,13 +319,45 @@ class DeviceAccessIntegrationTest {
     }
 
     @Test
+    void cpuShortPauseInvalidatesBaselineAndRejectsDelayedPoint(@TempDir Path dir) throws Exception {
+        try (var registry = DeviceRegistry.open(dir.resolve("devices.db")); var client = certificate.client();
+             var server = start(registry)) {
+            var network = new Network(client, server.port());
+            var device = network.bind(registry.issue("cpu").code());
+            var c = network.connect(device);
+            c.heartbeat("ACTIVE");
+            var point = metric(c);
+            c.peer.send(point.toString());
+            assertEquals("ACCEPTED", c.peer.read().path("status").asText());
+            assertEquals("FRESH", registry.cpu(c.deviceId).status());
+            var at = registry.devices().getFirst().lastHeartbeatAt();
+            assertTrue(registry.pause(c.deviceId));
+            assertTrue(registry.resume(c.deviceId));
+            assertEquals("STALE", registry.cpu(c.deviceId).status());
+            assertEquals(at, registry.devices().getFirst().lastHeartbeatAt());
+            c.peer.send(point.put("sequence", 99).toString());
+            var reply = c.peer.read();
+            while ("deviceState".equals(reply.path("type").asText())) {
+                reply = c.peer.read();
+            }
+            assertEquals("PERMIT_EXPIRED", reply.path("status").asText());
+            assertEquals("ACTIVE", reply.path("state").asText());
+            assertEquals(3, reply.path("epoch").asLong());
+            assertEquals(1, registry.history(c.deviceId, 15).size());
+            c.peer.send(point.put("sequence", 2).put("epoch", 3).toString());
+            assertEquals("ACCEPTED", c.peer.read().path("status").asText());
+            assertEquals("FRESH", registry.cpu(c.deviceId).status());
+        }
+    }
+
+    @Test
     void cpuContractUsesRealSessionAndCommitsBeforeAck(@TempDir Path dir) throws Exception {
         var db = dir.resolve("devices.db");
         try (var registry = DeviceRegistry.open(db); var client = certificate.client(); var server = start(registry)) {
             var network = new Network(client, server.port());
             var device = network.bind(registry.issue("cpu").code());
             var c = network.connect(device);
-            c.heartbeat("ACTIVE");
+            assertEquals(1, c.heartbeat("ACTIVE"));
             var before = registry.devices().getFirst().lastHeartbeatAt();
             var point = metric(c);
             c.peer.send(point.toString());
@@ -351,11 +385,17 @@ class DeviceAccessIntegrationTest {
             assertEquals("ACCEPTED", c.peer.read().path("status").asText());
             assertEquals(before, registry.devices().getFirst().lastHeartbeatAt());
             assertTrue(registry.pause(c.deviceId));
+            c.state("PAUSED", 2);
             c.peer.send(point.toString());
-            assertEquals("PAUSED", c.peer.read().path("status").asText());
-            c.heartbeat("PAUSED");
+            var paused = c.peer.read();
+            assertEquals("PAUSED", paused.path("status").asText());
+            assertEquals("PAUSED", paused.path("state").asText());
+            assertEquals(2, paused.path("epoch").asLong());
+            assertEquals(2, c.heartbeat("PAUSED"));
             assertTrue(registry.resume(c.deviceId));
-            c.heartbeat("ACTIVE");
+            c.state("ACTIVE", 3);
+            assertEquals(3, c.heartbeat("ACTIVE"));
+            point.put("epoch", 3);
             try (var conn = DriverManager.getConnection("jdbc:sqlite:" + db);
                  var sql = conn.createStatement()) {
                 sql.execute("CREATE TRIGGER fail_point BEFORE INSERT ON cpu_point BEGIN SELECT RAISE(ABORT,'fail'); END");
@@ -369,7 +409,11 @@ class DeviceAccessIntegrationTest {
     }
 
     private static ObjectNode metric(Connection c) throws Exception {
-        var path = Path.of("../contracts/examples/metric-v1.json");
+        return metric(c, "metric-v2.json");
+    }
+
+    private static ObjectNode metric(Connection c, String example) throws Exception {
+        var path = Path.of("../contracts/examples", example);
         var point = (ObjectNode) JSON.readTree(Files.readString(path));
         return point.put("deviceId", c.deviceId).put("sessionId", c.sessionId.toString());
     }
@@ -380,12 +424,21 @@ class DeviceAccessIntegrationTest {
              var server = start(registry)) {
             var network = new Network(client, server.port());
             var device = network.bind(registry.issue("cpu").code());
-            for (int i = 0; i < 8; i++) {
+            var early = network.connect(device);
+            early.peer.send(metric(early).toString());
+            early.peer.expectClosed(1008);
+            for (int i = 0; i < 15; i++) {
                 var c = network.connect(device);
                 c.heartbeat("ACTIVE");
-                var point = metric(c);
+                var point = i == 0 ? metric(c, "metric-v1.json") : metric(c);
                 switch (i) {
-                    case 0 -> point.put("version", 2);
+                    case 14 -> point.put("version", 1);
+                    case 8 -> point.remove("epoch");
+                    case 9 -> point.put("epoch", 0);
+                    case 10 -> point.put("epoch", 1.5);
+                    case 11 -> point.put("epoch", 2);
+                    case 12 -> point.put("epoch", "1");
+                    case 13 -> point.put("epoch", java.math.BigInteger.ONE.shiftLeft(63));
                     case 1 -> point.withObject("/metrics").putNull("cpuPercent");
                     case 2 -> point.withObject("/metrics").put("cpuPercent", 101);
                     case 3 -> point.put("sessionId", "wrong");
@@ -483,9 +536,17 @@ class DeviceAccessIntegrationTest {
     }
 
     private record Connection(WebSocketPeer peer, String deviceId, UUID sessionId) {
-        void heartbeat(String expected) throws Exception {
+        void state(String expected, long epoch) throws Exception {
+            var push = peer.read();
+            assertEquals("deviceState", push.path("type").asText());
+            assertEquals(sessionId.toString(), push.path("sessionId").asText());
+            assertEquals(expected, push.path("state").asText());
+            assertEquals(epoch, push.path("epoch").asLong());
+        }
+
+        long heartbeat(String expected) throws Exception {
             sendHeartbeat();
-            expectAck(expected);
+            return expectAck(expected);
         }
 
         void sendHeartbeat() throws Exception {
@@ -493,10 +554,11 @@ class DeviceAccessIntegrationTest {
                     "sessionId", sessionId)));
         }
 
-        void expectAck(String expected) throws Exception {
+        long expectAck(String expected) throws Exception {
             var response = peer.read();
             assertEquals("heartbeatAck", response.path("type").asText());
             assertEquals(expected, response.path("state").asText());
+            return response.path("epoch").asLong();
         }
     }
 }

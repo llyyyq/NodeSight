@@ -21,6 +21,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -69,7 +70,10 @@ final class DeviceRoutes {
     private final class Connection {
         private static final int MAX_PENDING = 4;
         private final ArrayDeque<PendingHeartbeat> pending = new ArrayDeque<>();
-        private boolean acknowledged;
+        private volatile boolean acknowledged;
+        private boolean welcomed;
+        private long latestEpoch = 1;
+        private DeviceAccess.Permission pendingState;
         private int overflow;
         private Runnable queued;
         private boolean processing;
@@ -97,27 +101,57 @@ final class DeviceRoutes {
             sendNext(ctx);
         }
 
+        void notifyState(WsContext ctx, DeviceAccess.Permission permission) {
+            synchronized (this) {
+                if (closed || permission.epoch() <= latestEpoch) {
+                    return;
+                }
+                latestEpoch = permission.epoch();
+                pendingState = permission;
+                if (!welcomed || sending) {
+                    return;
+                }
+                sending = true;
+            }
+            sendNext(ctx);
+        }
+
+        synchronized void welcomeSent() {
+            welcomed = true;
+        }
+
         private void sendNext(WsContext ctx) {
+            try {
+                dispatchNext(ctx);
+            } catch (IOException | RuntimeException failure) {
+                internalError(ctx);
+            }
+        }
+
+        private void dispatchNext(WsContext ctx) throws IOException {
             Outbound next;
             synchronized (this) {
-                next = control.isEmpty() ? metrics.pollFirst() : control.removeFirst();
+                if (!closed && welcomed && pendingState != null && control.isEmpty()) {
+                    var state = pendingState;
+                    pendingState = null;
+                    next = new Outbound(JSON.writeValueAsString(Map.of("type", "deviceState",
+                            "sessionId", session.sessionId(), "state", state.state(), "epoch", state.epoch())), () -> {});
+                } else {
+                    next = control.isEmpty() ? metrics.pollFirst() : control.removeFirst();
+                }
                 if (closed || next == null) {
                     sending = false;
                     return;
                 }
             }
-            try {
-                ctx.session.sendText(next.text(), Callback.from(() -> {
-                    try {
-                        next.sent().run();
-                        sendNext(ctx);
-                    } catch (RuntimeException failure) {
-                        internalError(ctx);
-                    }
-                }, failure -> internalError(ctx)));
-            } catch (RuntimeException failure) {
-                internalError(ctx);
-            }
+            ctx.session.sendText(next.text(), Callback.from(() -> {
+                try {
+                    next.sent().run();
+                    sendNext(ctx);
+                } catch (RuntimeException failure) {
+                    internalError(ctx);
+                }
+            }, failure -> internalError(ctx)));
         }
 
         synchronized boolean attach(Session handle) {
@@ -330,19 +364,20 @@ final class DeviceRoutes {
     private void connect(WsContext ctx) {
         try {
             String token = ctx.header("Authorization").substring("Bearer ".length());
-            var result = access.connect(ctx.header("X-Device-Id"), token, () -> reject(ctx));
+            Connection connection = ctx.attribute(HANDLE);
+            var result = access.connect(ctx.header("X-Device-Id"), token, () -> reject(ctx),
+                    permission -> connection.notifyState(ctx, permission));
             if (result.isEmpty()) {
                 reject(ctx);
                 return;
             }
             var session = result.get();
-            Connection connection = ctx.attribute(HANDLE);
             if (!connection.attach(session)) {
                 disconnect(session);
                 return;
             }
             connection.send(ctx, JSON.writeValueAsString(Map.of("type", "connected", "deviceId", session.deviceId(),
-                    "sessionId", session.sessionId())), true, () -> {});
+                    "sessionId", session.sessionId())), true, connection::welcomeSent);
         } catch (IOException | RuntimeException failure) {
             internalError(ctx);
         }
@@ -362,6 +397,10 @@ final class DeviceRoutes {
                 return;
             }
             if ("metric.sample".equals(body.path("type").textValue())) {
+                if (!connection.acknowledged) {
+                    reject(ctx);
+                    return;
+                }
                 CpuSample point;
                 try {
                     point = parseMetric(session, body, receivedAt);
@@ -381,13 +420,21 @@ final class DeviceRoutes {
                         internalError(ctx);
                         return;
                     }
-                    if (result == DeviceAccess.MetricResult.REJECTED) {
+                    if (result == null) {
+                        internalError(ctx);
+                        return;
+                    }
+                    if (result.status() == DeviceAccess.MetricResult.REJECTED) {
                         reject(ctx);
                         return;
                     }
                     try {
-                        var ack = Map.of("type", "metricAck", "sessionId", session.sessionId(),
-                                "sequence", point.sequence(), "status", result);
+                        var ack = new HashMap<String, Object>(Map.of("type", "metricAck", "sessionId",
+                                session.sessionId(), "sequence", point.sequence(), "status", result.status()));
+                        if (result.permission() != null) {
+                            ack.put("state", result.permission().state());
+                            ack.put("epoch", result.permission().epoch());
+                        }
                         connection.send(ctx, JSON.writeValueAsString(ack), false, connection.replies::release);
                     } catch (IOException | RuntimeException error) {
                         internalError(ctx);
@@ -409,11 +456,13 @@ final class DeviceRoutes {
 
     private static CpuSample parseMetric(Session session, JsonNode body, Instant receivedAt) {
         var version = body.path("version");
+        var epoch = body.path("epoch");
         var sequence = body.path("sequence");
         var metrics = body.path("metrics");
         var reasons = body.path("missingReasons");
         String sampled = body.path("sampledAt").textValue();
-        if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() != 1
+        if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() != 2
+                || !epoch.isIntegralNumber() || !epoch.canConvertToLong() || epoch.longValue() <= 0
                 || !sequence.isIntegralNumber() || !sequence.canConvertToLong() || !metrics.isObject()
                 || sampled == null || !sampled.endsWith("Z") || (!reasons.isMissingNode() && !reasons.isObject())) {
             throw new IllegalArgumentException();
@@ -425,7 +474,7 @@ final class DeviceRoutes {
         }
         return new CpuSample(session.deviceId(), session.sessionId().toString(), sequence.longValue(),
                 Instant.parse(sampled), receivedAt, value == null ? null : value.doubleValue(),
-                reason == null ? null : CpuSample.Missing.valueOf(reason.textValue()));
+                reason == null ? null : CpuSample.Missing.valueOf(reason.textValue()), epoch.longValue());
     }
 
     private void processHeartbeat(WsContext ctx, Connection connection, PendingHeartbeat beat) {
@@ -438,10 +487,9 @@ final class DeviceRoutes {
             if (!connection.begin()) {
                 return;
             }
-            DeviceAccess.State state;
+            DeviceAccess.Permission permission;
             try {
-                state = access.heartbeat(session, beat.receivedAt(), beat.receivedNanos())
-                        .orElse(DeviceAccess.State.REVOKED);
+                permission = access.heartbeatPermission(session, beat.receivedAt(), beat.receivedNanos()).orElse(null);
             } finally {
                 if (connection.finish()) {
                     disconnect(session);
@@ -450,11 +498,12 @@ final class DeviceRoutes {
             if (connection.session != session) {
                 return;
             }
-            if (state == DeviceAccess.State.REVOKED) {
+            if (permission == null || permission.state() == DeviceAccess.State.REVOKED) {
                 reject(ctx);
                 return;
             }
-            String ack = JSON.writeValueAsString(Map.of("type", "heartbeatAck", "state", state));
+            String ack = JSON.writeValueAsString(Map.of("type", "heartbeatAck", "state", permission.state(),
+                    "epoch", permission.epoch()));
             connection.send(ctx, ack, true, () -> {
                 try {
                     connection.sent(ctx);
