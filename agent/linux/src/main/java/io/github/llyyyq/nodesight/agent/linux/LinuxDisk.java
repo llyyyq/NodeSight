@@ -155,12 +155,12 @@ public final class LinuxDisk implements DiskSampler.Source {
         }
         try (var volume = LinuxVolume.open(loader.get(), path)) {
             verify(selected, volume.fd());
-            Target target = mapping == null ? null : resolve(selected, volume, mapping);
+            Target target = mapping == null ? null : resolve(selected, volume, mapping, expected);
             if (expected != null && !expected.equals(target)) {
                 throw new DiskSampler.TargetChangedException();
             }
             var value = volume.read();
-            if (mapping != null && !target.equals(resolve(selected, volume, mapping))) {
+            if (mapping != null && !target.equals(resolve(selected, volume, mapping, target))) {
                 throw new DiskSampler.TargetChangedException();
             }
             verify(selected, volume.fd());
@@ -168,9 +168,14 @@ public final class LinuxDisk implements DiskSampler.Source {
         }
     }
 
-    private Target resolve(Identity identity, LinuxVolume volume, Mapping mapping) throws IOException {
+    private Target resolve(Identity identity, LinuxVolume volume, Mapping mapping, Target expected)
+            throws IOException {
         Mount mount = identity.mount();
         UUID uuid = volume.fileSystemUuid();
+        // 短 fd 已给出有效身份，不能让后续映射暂失掩盖换卷证据。
+        if (expected != null && !expected.fileSystemUuid().equals(uuid)) {
+            throw new DiskSampler.TargetChangedException();
+        }
         if (!"ext4".equals(mount.type()) || !mapping.matches(mount, uuid)) {
             throw new IOException();
         }

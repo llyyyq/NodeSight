@@ -217,6 +217,76 @@ class LinuxVolumeSnapshotTest {
     }
 
     @Test
+    void changedUuidBeforeCapacityOutranksMappingFailure() throws IOException {
+        checkUuidReplacement(false);
+    }
+
+    @Test
+    void changedUuidAfterCapacityOutranksMappingFailure() throws IOException {
+        checkUuidReplacement(true);
+    }
+
+    private void checkUuidReplacement(boolean afterRead) throws IOException {
+        for (boolean throwsIo : new boolean[]{false, true}) {
+            var store = new PathStore(Change.NONE);
+            var disk = store.disk();
+            var saved = disk.bindTarget(store);
+            Mapping mapping = (mount, id) -> {
+                if (!FS.equals(id) && throwsIo) {
+                    throw new IOException();
+                }
+                return FS.equals(id) && store.matches(mount, id);
+            };
+            var running = disk.openTarget(saved, mapping);
+            assertEquals(COMPLETE_A, running.sample());
+            var other = new UUID(2, 3);
+            if (afterRead) {
+                store.uuidAfterRead = other;
+            } else {
+                store.uuid = other;
+            }
+            assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+            assertEquals(other, store.uuid);
+            int stats = afterRead ? 3 : 2;
+            store.check(3, stats, 3);
+            var retry = disk.openTarget(saved, mapping);
+            assertInstanceOf(DiskSampler.Missing.class, retry.sample());
+            store.uuidAfterRead = null;
+            store.uuid = FS;
+            assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+            store.check(4, stats, 4);
+            assertEquals(COMPLETE_A, retry.sample());
+            assertEquals(COMPLETE_A, disk.openTarget(saved, mapping).sample());
+            store.check(6, stats + 2, 6);
+        }
+    }
+
+    @Test
+    void unconfirmedUuidOrMappingAloneAllowsFullRecheck() throws IOException {
+        var store = new PathStore(Change.NONE);
+        var disk = store.disk();
+        var saved = disk.bindTarget(store);
+        for (Mapping failure : List.<Mapping>of((mount, id) -> false,
+                (mount, id) -> { throw new IOException(); },
+                (mount, id) -> { throw new AccessDeniedException(""); })) {
+            assertThrows(IOException.class, () -> disk.bindTarget(failure));
+            var running = disk.openTarget(saved, (mount, id) ->
+                    store.claims == null ? store.matches(mount, id) : failure.matches(mount, id));
+            assertEquals(COMPLETE_A, running.sample());
+            store.claims = List.of();
+            assertInstanceOf(DiskSampler.Missing.class, running.sample());
+            store.claims = null;
+            assertEquals(COMPLETE_A, running.sample());
+            store.uuidAfterRead = new UUID(0, 0);
+            assertInstanceOf(DiskSampler.Missing.class, running.sample());
+            store.uuidAfterRead = null;
+            store.uuid = FS;
+            assertEquals(COMPLETE_A, running.sample());
+        }
+        assertEquals(store.opens, store.closes);
+    }
+
+    @Test
     void d01UuidAndUniqueCurrentMappingAreMandatory() throws Exception {
         var store = new PathStore(Change.NONE);
         var saved = store.disk().bindTarget(store);
@@ -343,6 +413,7 @@ class LinuxVolumeSnapshotTest {
         }
 
         private UUID uuid = FS;
+        private UUID uuidAfterRead;
         private List<String> claims;
 
         LinuxDisk disk() {
@@ -436,6 +507,9 @@ class LinuxVolumeSnapshotTest {
             assertEquals(17, fd);
             assertEquals(112, data.size());
             stats++;
+            if (uuidAfterRead != null) {
+                uuid = uuidAfterRead;
+            }
             if (statError) {
                 Native.setLastError(5);
                 return -1;
