@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 import io.github.llyyyq.nodesight.center.telemetry.Memory;
@@ -17,6 +18,7 @@ import io.javalin.websocket.WsMessageContext;
 import org.eclipse.jetty.websocket.api.Callback;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.Duration;
@@ -43,6 +45,8 @@ final class DeviceRoutes {
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final ObjectReader FRAMES = JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+    private static final BigDecimal MAX_CPU = BigDecimal.valueOf(100);
 
     private final DeviceAccess access;
     private final AuthLimit bindings = new AuthLimit();
@@ -392,7 +396,13 @@ final class DeviceRoutes {
         try {
             Connection connection = ctx.attribute(HANDLE);
             Session session = connection.session;
-            JsonNode body = JSON.readTree(ctx.message());
+            JsonNode body;
+            try {
+                body = FRAMES.readTree(ctx.message());
+            } catch (NumberFormatException | ArithmeticException invalidExponent) {
+                reject(ctx);
+                return;
+            }
             if (session == null
                     || !session.deviceId().equals(body.path("deviceId").textValue())
                     || !session.sessionId().toString().equals(body.path("sessionId").textValue())) {
@@ -476,7 +486,7 @@ final class DeviceRoutes {
             throw new IllegalArgumentException();
         }
         return new CpuSample(session.deviceId(), session.sessionId().toString(), sequence.longValue(),
-                Instant.parse(sampled), receivedAt, value == null ? null : value.doubleValue(),
+                Instant.parse(sampled), receivedAt, measurement(value, MAX_CPU),
                 reason == null ? null : CpuSample.Missing.valueOf(reason.textValue()), epoch.longValue(),
                 parseMemory(metrics, reasons), parseHost(metrics, reasons));
     }
@@ -516,7 +526,23 @@ final class DeviceRoutes {
         }
         var missing = reason(reasons.get(key), CpuSample.Missing.class);
         return value == null && missing == null ? null
-                : new HostMetrics.Rate(value == null ? null : value.doubleValue(), missing);
+                : new HostMetrics.Rate(measurement(value, null), missing);
+    }
+
+    // 先比较原始十进制数，避免越界值在舍入后变成合法端点。
+    private static Double measurement(JsonNode value, BigDecimal maximum) {
+        if (value == null) {
+            return null;
+        }
+        var exact = value.decimalValue();
+        if (exact.signum() < 0 || maximum != null && exact.compareTo(maximum) > 0) {
+            throw new IllegalArgumentException();
+        }
+        double result = exact.doubleValue();
+        if (!Double.isFinite(result) || result == 0 && exact.signum() != 0) {
+            throw new IllegalArgumentException();
+        }
+        return result;
     }
 
     private static <T extends Enum<T>> T reason(JsonNode node, Class<T> type) {
