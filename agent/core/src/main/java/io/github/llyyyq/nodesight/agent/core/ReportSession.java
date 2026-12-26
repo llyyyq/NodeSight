@@ -12,24 +12,27 @@ import java.util.function.LongSupplier;
 
 import static io.github.llyyyq.nodesight.agent.core.Protocol.*;
 
-final class ReportSession {
+final class ReportSession implements AutoCloseable {
     private static final long HEARTBEAT = TimeUnit.SECONDS.toNanos(10);
     private static final long PERIOD = CpuSampler.DEFAULT_PERIOD.toNanos();
-    private final CpuSampler sampler;
-    private final MemorySampler memory;
+    private final SamplingLane lane;
+    private final boolean memory;
+    private SamplingLane.Round round;
+    private boolean baseline;
     private final String device;
     private final String session;
     private final Set<Long> pending = new HashSet<>();
     private long sequence;
     private long nextBeat;
     private long nextSample;
+    private long retryAt;
     private boolean waiting;
     private boolean active;
     private boolean confirmed;
     private long epoch;
     private String state;
 
-    ReportSession(Binding local, String welcome, CpuSampler sampler, MemorySampler memory, long now) throws IOException {
+    ReportSession(Binding local, String welcome, SamplingLane lane, long now) throws IOException {
         String device = local.deviceId();
         var node = parse(welcome);
         require("connected".equals(field(node, "type")) && device.equals(field(node, "deviceId")));
@@ -53,18 +56,32 @@ final class ReportSession {
         if (!supported.containsAll(local.capabilities())) {
             throw new Incompatible();
         }
-        this.memory = local.capabilities().contains("memory") ? memory : null;
+        this.memory = local.capabilities().contains("memory");
         this.device = device;
-        this.sampler = sampler;
-        sampler.reset();
+        this.lane = lane;
         nextBeat = now;
     }
 
     long delay(long now) {
-        return active ? Math.min(nextBeat - now, nextSample - now) : nextBeat - now;
+        long delay = nextBeat - now;
+        if (active) {
+            if (round != null) {
+                if (round.result != null) {
+                    return 0;
+                }
+                delay = Math.min(delay, SamplingLane.BUDGET - (now - round.start));
+                return baseline ? Math.min(delay, nextSample - now) : delay;
+            }
+            delay = Math.min(delay, nextSample - now);
+            if (baseline && !lane.busy()) {
+                delay = Math.min(delay, retryAt - now);
+            }
+        }
+        return delay;
     }
 
-    String next(long now) throws IOException {
+    String next(LongSupplier clock) throws IOException {
+        long now = clock.getAsLong();
         if (now - nextBeat >= 0) {
             require(!waiting);
             waiting = true;
@@ -72,18 +89,86 @@ final class ReportSession {
             return JSON.createObjectNode().put("type", "heartbeat").put("deviceId", device)
                     .put("sessionId", session).toString();
         }
-        if (!active || now - nextSample < 0) {
+        if (!active) {
             return null;
         }
-        require(pending.size() < 8 && sequence < Long.MAX_VALUE);
-        nextSample = now + PERIOD;
-        var value = sampler.sample();
-        pending.add(++sequence);
-        if (memory == null) {
-            return metric(device, session, epoch, sequence, Instant.now(), value).toString();
+        if (baseline) {
+            establishBaseline(now, clock);
+            if (baseline) {
+                if (now - nextSample < 0) {
+                    return null;
+                }
+                nextSample = now + PERIOD;
+                return unavailable();
+            }
         }
-        var physical = memory.sample();
-        return metric(device, session, epoch, sequence, Instant.now(), value, physical).toString();
+        if (round == null) {
+            if (now - nextSample < 0) {
+                return null;
+            }
+            nextSample = now + PERIOD;
+            round = lane.start(now, clock, false, memory);
+        }
+        if (round != null) {
+            var result = round.result;
+            // 已发布的结果按读取完成时间判定，控制帧处理耗时不占采样预算。
+            if (result != null && !round.expired(result.finished())) {
+                round = null;
+                if (result.cpu() == CpuSampler.Missing.BASELINE) {
+                    nextSample = result.finished() + PERIOD;
+                }
+                return report(result.sampledAt(), result.cpu(), result.memory());
+            }
+            if (!round.expired(now) && result == null) {
+                return null;
+            }
+        }
+        discard();
+        baseline = true;
+        retryAt = now;
+        return unavailable();
+    }
+
+    private void establishBaseline(long now, LongSupplier clock) {
+        if (round == null && now - retryAt >= 0) {
+            round = lane.start(now, clock, true, false);
+        }
+        if (round == null) {
+            return;
+        }
+        var result = round.result;
+        if (result != null && !round.expired(result.finished())) {
+            baseline = false;
+            nextSample = result.finished() + PERIOD;
+            round = null;
+        } else if (round.expired(now)) {
+            retryAt = round.start + PERIOD;
+            discard();
+        }
+    }
+
+    private String unavailable() throws IOException {
+        return report(Instant.now(), CpuSampler.Missing.READ_FAILED, MemorySampler.Missing.READ_FAILED);
+    }
+
+    private String report(Instant time, CpuSampler.Sample cpu, MemorySampler.Sample physical) throws IOException {
+        require(pending.size() < 8 && sequence < Long.MAX_VALUE);
+        pending.add(++sequence);
+        return memory ? metric(device, session, epoch, sequence, time, cpu, physical).toString()
+                : metric(device, session, epoch, sequence, time, cpu).toString();
+    }
+
+    private void discard() {
+        if (round != null) {
+            round.cancelled = true;
+            round = null;
+        }
+    }
+
+    @Override
+    public void close() {
+        active = false;
+        discard();
     }
 
     void receive(String text, LongSupplier now) throws IOException {
@@ -135,10 +220,13 @@ final class ReportSession {
         state = next;
         confirmed |= heartbeat;
         active = confirmed && next.equals("ACTIVE");
-        sampler.reset();
+        discard();
+        baseline = active;
         if (active) {
-            sampler.sample();
-            nextSample = now.getAsLong() + PERIOD;
+            long start = now.getAsLong();
+            retryAt = start;
+            nextSample = start + PERIOD;
+            round = lane.start(start, now, true, false);
         }
     }
 }

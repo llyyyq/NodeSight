@@ -19,7 +19,7 @@ import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
 /** 仅供启动中心的本机进程使用。输入输出流由启动方持有。 */
 final class OwnerConsole {
     private static final String HELP = "issue <别名> | cancel <绑定编号> | list | rename <deviceId> <新别名>"
-            + " | pause <deviceId> | resume <deviceId> | revoke <deviceId> | history <deviceId> [minutes] | help | quit";
+            + " | pause <deviceId> | resume <deviceId> | revoke <deviceId> | history <deviceId> [minutes] | health | help | quit";
     private static final Pattern ID = Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     private static final Pattern ALIAS = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N} ._()（）-]*");
     // 防止操作者误把独立的绑定码或设备凭据当作别名保存和展示。
@@ -33,6 +33,10 @@ final class OwnerConsole {
     }
 
     static int run(DeviceRegistry registry, Reader input, PrintStream out) {
+        return run(registry, input, out, new CenterHealth(registry, () -> null));
+    }
+
+    static int run(DeviceRegistry registry, Reader input, PrintStream out, CenterHealth health) {
         var reader = new BufferedReader(input);
         try {
             String line;
@@ -44,7 +48,9 @@ final class OwnerConsole {
                     if (command.equals("quit")) {
                         break;
                     }
-                    if (!command.isEmpty()) {
+                    if (command.equals("health")) {
+                        out.println(health.line());
+                    } else if (!command.isEmpty()) {
                         try {
                             execute(command, registry, out);
                         } catch (IllegalStateException failure) {

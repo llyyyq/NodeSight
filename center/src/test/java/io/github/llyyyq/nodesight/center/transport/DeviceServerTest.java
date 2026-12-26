@@ -416,9 +416,11 @@ class DeviceServerTest {
         var first = submitBinding("invalid");
         try {
             entered.get(5, TimeUnit.SECONDS);
+            assertEquals(0, server.pendingControl());
             var queued = IntStream.range(0, 9).mapToObj(i -> submitBinding("test-code")).toList();
             var rejected = CompletableFuture.anyOf(queued.toArray(CompletableFuture[]::new));
             assertEquals(503, rejected.get(3, TimeUnit.SECONDS));
+            assertEquals(8, server.pendingControl());
             assertEquals(1, queued.stream().filter(CompletableFuture::isDone).count());
             Thread.sleep(Duration.ofMillis(2100));
             release.complete(null);

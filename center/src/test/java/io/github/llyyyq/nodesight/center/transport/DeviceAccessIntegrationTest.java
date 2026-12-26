@@ -35,6 +35,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -218,6 +219,8 @@ class DeviceAccessIntegrationTest {
             try {
                 first.sendHeartbeat();
                 awaitStoreCall("saveHeartbeat");
+                assertEquals(2, registry.sessionCounts().activeConnections());
+                assertEquals(1, registry.sessionCounts().onlineDevices());
                 first.sendHeartbeat();
                 first.peer().expectPongBeforeAck();
                 active.heartbeat("ACTIVE");
@@ -387,6 +390,8 @@ class DeviceAccessIntegrationTest {
             assertEquals("ACCEPTED", ack.path("status").asText());
             assertEquals(c.sessionId.toString(), ack.path("sessionId").asText());
             assertEquals(point.path("sequence"), ack.path("sequence"));
+            var committed = registry.metricHealth().committedAt();
+            assertNotNull(committed);
             try (var observer = new CpuHistory(
                     db, java.time.Clock.systemUTC(), p -> false)) {
                 assertEquals(42.5, observer.latest(c.deviceId, c.sessionId.toString()).orElseThrow().cpuPercent());
@@ -396,6 +401,8 @@ class DeviceAccessIntegrationTest {
             point.withObject("/metrics").put("cpuPercent", 0);
             c.peer.send(point.toString());
             assertEquals("CONFLICT", c.peer.read().path("status").asText());
+            assertEquals(committed, registry.metricHealth().committedAt());
+            assertEquals(3, registry.metricHealth().count());
             point.put("sequence", 2);
             c.peer.send(point.toString());
             assertEquals("ACCEPTED", c.peer.read().path("status").asText());
@@ -493,6 +500,14 @@ class DeviceAccessIntegrationTest {
                 assertEquals(9, busy.path("sequence").longValue());
                 assertEquals("BUSY", busy.path("status").asText());
                 assertEquals(1, registry.cpu(c.deviceId).dropped());
+                var stats = registry.metricHealth();
+                assertEquals(8, stats.pending());
+                assertEquals(8, stats.maxPending());
+                assertTrue(stats.backlog());
+                assertTrue(stats.recentDrop());
+                assertEquals(1, stats.dropped());
+                assertEquals(0, stats.count());
+                assertNull(stats.committedAt());
                 c.heartbeat("ACTIVE");
                 var next = network.connect(device);
                 next.heartbeat("ACTIVE");

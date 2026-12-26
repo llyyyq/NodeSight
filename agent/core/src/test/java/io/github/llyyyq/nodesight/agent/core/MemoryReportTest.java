@@ -33,11 +33,11 @@ class MemoryReportTest {
             welcome.set("metricCapabilities", JSON.readTree(capabilities));
         }
         var cpu = new CpuSampler(() -> new CpuSampler.Counters(1, ++ticks, 0));
-        var c = new ReportSession(local, welcome.toString(), cpu, new MemorySampler(() -> {
+        var c = new ReportSession(local, welcome.toString(), new SamplingLane(cpu, new MemorySampler(() -> {
             reads++;
             return source.read();
-        }), 0);
-        assertEquals("heartbeat", parse(c.next(0)).path("type").asText());
+        }), Runnable::run), 0);
+        assertEquals("heartbeat", parse(c.next(() -> 0)).path("type").asText());
         c.receive("{\"type\":\"heartbeatAck\",\"state\":\"ACTIVE\",\"epoch\":1}", () -> 0);
         return c;
     }
@@ -62,7 +62,7 @@ class MemoryReportTest {
         assertEquals(List.of("cpu"), legacy.capabilities());
         for (String caps : new String[]{null, BOTH}) {
             var c = open(legacy, caps, () -> fail("Unauthorized read"));
-            assertFalse(c.next(PERIOD).contains("memory"));
+            assertFalse(c.next(() -> PERIOD).contains("memory"));
         }
         for (String invalid : List.of("null", "[]", "[\"cpu\",\"cpu\"]", "[\"memory\"]", "[\"cpu\",\"disk\"]", "\"cpu\"")) {
             tree.set("capabilities", JSON.readTree(invalid));
@@ -83,12 +83,12 @@ class MemoryReportTest {
 
     @Test
     void d02PartialReadStillReportsCpu() throws Exception {
-        var partial = parse(open(binding(true), BOTH, () -> new MemorySampler.TotalOnly(8192)).next(PERIOD));
+        var partial = parse(open(binding(true), BOTH, () -> new MemorySampler.TotalOnly(8192)).next(() -> PERIOD));
         assertEquals(8192, partial.at("/metrics/memoryTotalBytes").longValue());
         assertEquals("UNAVAILABLE", partial.at("/missingReasons/memoryAvailableBytes").textValue());
         assertFalse(partial.path("metrics").has("memoryAvailableBytes"));
         for (var missing : MemorySampler.Missing.values()) {
-            var point = parse(open(binding(true), BOTH, () -> missing).next(PERIOD));
+            var point = parse(open(binding(true), BOTH, () -> missing).next(() -> PERIOD));
             assertEquals(0, point.at("/metrics/cpuPercent").asDouble(-1));
             assertEquals(1, point.path("metrics").size());
             assertEquals(missing == MemorySampler.Missing.DENIED ? "PERMISSION_DENIED" : "UNAVAILABLE",
@@ -107,7 +107,7 @@ class MemoryReportTest {
         assertEquals(Long.MAX_VALUE, point.at("/metrics/memoryAvailableBytes").longValue());
         assertFalse(point.path("metrics").has("memoryUsedPercent"));
         var failed = open(binding(true), BOTH, () -> { throw new IOException("private path"); });
-        String text = failed.next(PERIOD);
+        String text = failed.next(() -> PERIOD);
         assertFalse(text.contains("private path"));
         assertEquals("UNAVAILABLE", parse(text).at("/missingReasons/memory").textValue());
     }
@@ -115,17 +115,17 @@ class MemoryReportTest {
     @Test
     void d04MemoryOnlyAtActiveIntervalEnd() throws Exception {
         var c = open(binding(true), BOTH, () -> new MemorySampler.Value(8192, 0));
-        assertNull(c.next(PERIOD - 1));
+        assertNull(c.next(() -> PERIOD - 1));
         assertEquals(0, reads);
-        assertEquals(0, parse(c.next(PERIOD)).at("/metrics/memoryAvailableBytes").asLong(-1));
+        assertEquals(0, parse(c.next(() -> PERIOD)).at("/metrics/memoryAvailableBytes").asLong(-1));
         var push = JSON.createObjectNode().put("type", "deviceState").put("sessionId", session);
         c.receive(push.put("epoch", 2).put("state", "PAUSED").toString(), () -> PERIOD + 1);
-        assertEquals("heartbeat", parse(c.next(2 * PERIOD)).path("type").asText());
-        assertNull(c.next(2 * PERIOD));
+        assertEquals("heartbeat", parse(c.next(() -> 2 * PERIOD)).path("type").asText());
+        assertNull(c.next(() -> 2 * PERIOD));
         c.receive(push.put("epoch", 3).put("state", "ACTIVE").toString(), () -> 2 * PERIOD);
-        assertNull(c.next(3 * PERIOD - 1));
+        assertNull(c.next(() -> 3 * PERIOD - 1));
         assertEquals(1, reads);
-        JsonNode next = parse(c.next(3 * PERIOD));
+        JsonNode next = parse(c.next(() -> 3 * PERIOD));
         assertEquals(2, reads);
         assertEquals(3, next.path("epoch").intValue());
         assertEquals(2, next.path("sequence").intValue());

@@ -55,6 +55,7 @@ final class CpuInbox implements AutoCloseable {
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().name("cpu-writer").factory());
     private final MetricStore history;
+    private final MetricHealth.Window health;
     private final Clock clock;
     private final LongSupplier nanoTime;
     private boolean running;
@@ -66,6 +67,7 @@ final class CpuInbox implements AutoCloseable {
         this.clock = clock;
         this.nanoTime = nanoTime;
         this.history = history;
+        health = new MetricHealth.Window(nanoTime, clock);
         worker.scheduleWithFixedDelay(this::clean, 10, 10, TimeUnit.SECONDS);
     }
 
@@ -164,6 +166,7 @@ final class CpuInbox implements AutoCloseable {
         }
         if (lane.pending >= 8) {
             lane.dropped++;
+            health.drop();
             return CompletableFuture.completedFuture(new MetricReply(BUSY));
         }
         var reply = new CompletableFuture<MetricReply>();
@@ -194,6 +197,7 @@ final class CpuInbox implements AutoCloseable {
                 }
             }
             var result = write(lane, job);
+            health.finish(result.status(), job.nanos());
             synchronized (this) {
                 lane.pending--;
             }
@@ -236,6 +240,18 @@ final class CpuInbox implements AutoCloseable {
         } catch (SQLException | RuntimeException failure) {
             return new MetricReply(STORAGE_ERROR);
         }
+    }
+
+    MetricHealth health() {
+        int pending = 0;
+        int max = 0;
+        synchronized (this) {
+            for (var lane : lanes.values()) {
+                pending += lane.pending;
+                max = Math.max(max, lane.pending);
+            }
+        }
+        return health.snapshot(pending, max);
     }
 
     DeviceRegistry.CpuView view(String id, boolean online) {

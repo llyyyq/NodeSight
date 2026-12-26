@@ -83,6 +83,15 @@ class DeviceIsolationTest {
                 }
                 assertEquals(0, registry.cpu(a.deviceId()).dropped());
                 assertEquals(0, registry.cpu(b.deviceId()).dropped());
+                var health = registry.metricHealth();
+                // 首个点和窗口开头的重复点可能已过期，不能把一分钟窗口当累计计数。
+                assertTrue(health.count() > 0 && health.count() <= 133);
+                assertFalse(health.truncated());
+                assertEquals(0, health.pending());
+                assertEquals(0, health.dropped());
+                assertEquals(0, health.errors());
+                assertNotNull(health.committedAt());
+                assertEquals(2, registry.sessionCounts().onlineDevices());
                 System.out.printf(Locale.ROOT,
                         "D06 window=%.3fs A=1+%d duplicateACK B=%d acceptedACK heartbeats=%d+%d lost=%d "
                                 + "AperiodMs=%s BperiodMs=%s visibilityUs=%s worstUs=%d%n",
@@ -122,6 +131,12 @@ class DeviceIsolationTest {
                 var output = ConsoleProbe.query(registry, c.deviceId());
                 latency[sent] = System.nanoTime() - times[sent];
                 checkVisible(output, c.deviceId(), c.sessionId().toString(), seq, latency[sent]);
+                // 窗口中段至少已完成前 28 秒的 56 条重复点及 B 的 6 条新点。
+                if (seq == 6) {
+                    var stats = registry.metricHealth();
+                    assertTrue(stats.count() >= 62);
+                    assertTrue(stats.p95Nanos() > 0 && stats.p95Nanos() <= stats.maxNanos());
+                }
                 sent++;
             } else {
                 continue;

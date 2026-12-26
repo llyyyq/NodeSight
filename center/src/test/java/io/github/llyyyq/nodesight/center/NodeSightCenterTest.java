@@ -126,10 +126,16 @@ class NodeSightCenterTest {
                     var message = assertSafeFailure(data, certificate.keyStore(), certificate.password());
                     assertTrue(message.contains("already in use"));
                 }
-                input.write("list\nissue 中文 别名\n" + exit + "\n");
+                input.write("health\nlist\nissue 中文 别名\n" + exit + "\n");
                 input.close();
                 assertTrue(child.waitFor(15, TimeUnit.SECONDS));
                 assertEquals(0, child.exitValue());
+                var health = output.readLine();
+                assertTrue(health.contains("activeConnections=0 onlineDevices=0 recoveringDevices=1"));
+                assertTrue(health.contains("pendingControl=0"));
+                assertTrue(health.contains("lastMetricCommittedAt=UNKNOWN"));
+                assertTrue(health.matches(".*jvmHeapUsedBytes=[0-9]+ .*"));
+                assertFalse(health.contains("重启 设备"));
                 assertEquals("devices=1", output.readLine());
                 String listing = output.readLine();
                 assertTrue(listing.contains("heartbeatStatus=RECOVERING"));
