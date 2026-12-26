@@ -82,7 +82,10 @@ public final class CpuHistory implements MetricStore {
             if (number(writer, "SELECT count(*) FROM pragma_table_info('cpu_point') WHERE name='epoch'") == 0) {
                 sql.execute("ALTER TABLE cpu_point ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1 CHECK(epoch>0)");
             }
-            for (var column : List.of("memory_total INTEGER", "memory_available INTEGER", "memory_missing TEXT")) {
+            for (var column : List.of("memory_total INTEGER", "memory_available INTEGER", "memory_missing TEXT",
+                    "disk_total INTEGER", "disk_available INTEGER", "disk_missing TEXT",
+                    "net_rx REAL", "net_tx REAL", "net_rx_missing TEXT", "net_tx_missing TEXT",
+                    "tcp_established INTEGER", "tcp_missing TEXT")) {
                 String name = column.substring(0, column.indexOf(' '));
                 if (number(writer, "SELECT count(*) FROM pragma_table_info('cpu_point') WHERE name=?", name) == 0) {
                     sql.execute("ALTER TABLE cpu_point ADD COLUMN " + column);
@@ -178,14 +181,23 @@ public final class CpuHistory implements MetricStore {
             return Result.EXPIRED;
         }
         var memory = point.memory();
+        var disk = point.host().disk();
+        var net = point.host().network();
+        var tcp = point.host().tcp();
         if (update("""
                 INSERT INTO cpu_point(d,s,seq,sampled,seconds,nanos,value,missing,epoch,
-                    memory_total,memory_available,memory_missing) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    memory_total,memory_available,memory_missing,disk_total,disk_available,disk_missing,
+                    net_rx,net_tx,net_rx_missing,net_tx_missing,tcp_established,tcp_missing)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 d, s, point.sequence(), point.sampledAt().toString(), received.getEpochSecond(), received.getNano(),
                 point.cpuPercent(), point.missing() == null ? null : point.missing().name(), point.epoch(),
                 memory.totalBytes(), memory.availableBytes(),
-                memory.missing() == null ? null : memory.missing().name()) != 1) {
+                name(memory.missing()), disk == null ? null : disk.totalBytes(), disk == null ? null : disk.availableBytes(),
+                disk == null ? null : name(disk.missing()), net == null ? null : net.rx().bytesPerSec(),
+                net == null ? null : net.tx().bytesPerSec(), net == null ? null : name(net.rx().missing()),
+                net == null ? null : name(net.tx().missing()), tcp == null ? null : tcp.established(),
+                tcp == null ? null : name(tcp.missing())) != 1) {
             throw new SQLException("CPU point not inserted");
         }
         return Result.STORED;
@@ -308,7 +320,35 @@ public final class CpuHistory implements MetricStore {
         return new CpuSample(device, session, row.getLong("seq"), Instant.parse(row.getString("sampled")),
                 Instant.ofEpochSecond(row.getLong("seconds"), row.getInt("nanos")),
                 reason == null ? row.getDouble("value") : null,
-                reason == null ? null : CpuSample.Missing.valueOf(reason), row.getLong("epoch"), memory);
+                reason == null ? null : CpuSample.Missing.valueOf(reason), row.getLong("epoch"), memory, readHost(row));
+    }
+
+    private static String name(Enum<?> reason) {
+        return reason == null ? null : reason.name();
+    }
+
+    private static HostMetrics readHost(ResultSet row) throws SQLException {
+        Long total = nullableLong(row, "disk_total");
+        Long available = nullableLong(row, "disk_available");
+        String diskReason = row.getString("disk_missing");
+        var disk = total == null && available == null && diskReason == null ? null
+                : new HostMetrics.Disk(total, available, diskReason == null ? null : HostMetrics.Missing.valueOf(diskReason));
+        var rx = readRate(row, "net_rx");
+        var tx = readRate(row, "net_tx");
+        var network = rx == null && tx == null ? null : new HostMetrics.Network(rx, tx);
+        Long count = nullableLong(row, "tcp_established");
+        String tcpReason = row.getString("tcp_missing");
+        var tcp = count == null && tcpReason == null ? null
+                : new HostMetrics.Tcp(count, tcpReason == null ? null : HostMetrics.Missing.valueOf(tcpReason));
+        return new HostMetrics(disk, network, tcp);
+    }
+
+    private static HostMetrics.Rate readRate(ResultSet row, String column) throws SQLException {
+        double value = row.getDouble(column);
+        Double rate = row.wasNull() ? null : value;
+        String reason = row.getString(column + "_missing");
+        return rate == null && reason == null ? null
+                : new HostMetrics.Rate(rate, reason == null ? null : CpuSample.Missing.valueOf(reason));
     }
 
     private static Long nullableLong(ResultSet row, String column) throws SQLException {
