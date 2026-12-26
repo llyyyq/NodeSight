@@ -19,6 +19,36 @@ class LinuxVolumeSnapshotTest {
     private static final DiskSampler.Value COMPLETE_A = new DiskSampler.Value(100, 80);
 
     @Test
+    void d02TransientChecksPreserveOnlyLockedInstance() throws IOException {
+        var store = new PathStore(Change.NONE);
+        var disk = store.disk();
+        var saved = disk.bindTarget(store);
+        var sampler = disk.openTarget(saved, store);
+        var valid = new DiskSampler.Value(100, 80);
+        assertEquals(valid, sampler.sample());
+        for (int check = 1; check <= 5; check++) {
+            for (IOException fault : new IOException[]{null, new AccessDeniedException("private"), new IOException()}) {
+                store.untilFault = check;
+                store.fault = fault;
+                assertInstanceOf(DiskSampler.Missing.class, sampler.sample());
+                assertEquals(valid, sampler.sample(), "recheck after stage " + check);
+            }
+        }
+        store.noDescriptor = true;
+        assertInstanceOf(DiskSampler.Missing.class, sampler.sample());
+        store.noDescriptor = false;
+        assertEquals(valid, sampler.sample());
+        store.untilFault = 1;
+        store.fault = null;
+        assertInstanceOf(DiskSampler.Missing.class, sampler.sample());
+        store.path = B;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, sampler.sample());
+        store.path = A;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, sampler.sample());
+        assertEquals(store.opens, store.closes);
+    }
+
+    @Test
     void d02StableVolumeRequiresCompleteSnapshot() {
         var store = new PathStore(Change.NONE);
         var sampler = store.sampler();
@@ -233,6 +263,41 @@ class LinuxVolumeSnapshotTest {
         assertThrows(IllegalArgumentException.class, () -> new Target("/data", "/", "ext4", 2, null));
     }
 
+    @Test
+    void d02StackedMountInvalidatesLockedInstanceInEitherOrder() throws IOException {
+        String a = "35 1 8:1 / /data rw - ext4 /dev/a rw\n";
+        String b = "36 1 8:2 / /data rw - ext4 /dev/b rw\n";
+        String remote = "37 1 0:3 / /data rw - nfs host:/other rw\n";
+        for (String stack : List.of(a + b, b + a, a + remote, remote + a, a + a + b)) {
+            var store = new PathStore(Change.NONE);
+            store.table = a;
+            var disk = store.disk();
+            var target = disk.bindTarget(store);
+            var running = disk.openTarget(target, store);
+            assertEquals(COMPLETE_A, running.sample());
+            store.table = stack;
+            assertThrows(IOException.class, () -> disk.bindTarget(store));
+            assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+            var retry = disk.openTarget(target, store);
+            assertInstanceOf(DiskSampler.Missing.class, retry.sample());
+            store.table = a;
+            assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+            store.check(2, 2, 2);
+            store.table = b;
+            store.path = B;
+            assertInstanceOf(DiskSampler.Missing.class, retry.sample());
+            store.path = A;
+            store.table = a;
+            assertEquals(COMPLETE_A, retry.sample());
+            store.table = a + a;
+            assertInstanceOf(DiskSampler.Missing.class, retry.sample());
+            store.table = "";
+            assertInstanceOf(DiskSampler.Missing.class, retry.sample());
+            store.table = a;
+            assertEquals(COMPLETE_A, retry.sample());
+        }
+    }
+
     private enum Change { NONE, AT_OPEN, PERSISTENT, TEMPORARY }
 
     private static final Identity A = new Identity(new Mount(35, 2049, "/", "ext4", "/dev/a"), 2);
@@ -247,7 +312,7 @@ class LinuxVolumeSnapshotTest {
         private int opens, stats, closes;
         private int visibleAvailable;
         private int openError;
-        private boolean hideDescriptor, statError, closeError, overflow, lostAfterRead;
+        private boolean noDescriptor, hideDescriptor, statError, closeError, overflow, lostAfterRead;
         private String version = "2.36";
 
         PathStore(Change change) {
@@ -288,7 +353,24 @@ class LinuxVolumeSnapshotTest {
 
         public String gnu_get_libc_version() { return version; }
 
-        public Identity current() { return path; }
+        private String table;
+
+        private int untilFault;
+        private IOException fault;
+
+        public Identity current() throws IOException {
+            if (untilFault > 0 && --untilFault == 0) {
+                if (fault != null) {
+                    throw fault;
+                }
+                return null;
+            }
+            if (table == null) {
+                return path;
+            }
+            var mount = LinuxDisk.mount(new java.io.BufferedReader(new java.io.StringReader(table)), "/data");
+            return mount == null ? null : new Identity(mount, path.inode());
+        }
 
         public long syscall(long number, long base, byte[] name, Memory how, long size) {
             assertEquals(437, number);
@@ -315,6 +397,9 @@ class LinuxVolumeSnapshotTest {
 
         public Node descriptor(int fd) throws IOException {
             assertEquals(17, fd);
+            if (noDescriptor) {
+                return null;
+            }
             if (hideDescriptor) {
                 throw new AccessDeniedException("private");
             }
