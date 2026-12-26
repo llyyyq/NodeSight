@@ -276,6 +276,40 @@ class HostSamplingTest {
     }
 
     @Test
+    void synchronousRejectionAfterReentryPreservesNewSlot() {
+        var rejected = new RejectedExecutionException();
+        class ReentrantExecutor implements java.util.concurrent.Executor {
+            final SamplingLane worker = new SamplingLane(
+                    new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, reads)), null, this);
+            boolean nested;
+
+            @Override
+            public void execute(Runnable task) {
+                if (nested) {
+                    core.add(task);
+                    return;
+                }
+                task.run();
+                assertFalse(worker.busy());
+                nested = true;
+                assertNotNull(worker.start(now, () -> now, false, false));
+                assertTrue(worker.busy());
+                throw rejected;
+            }
+        }
+        var worker = new ReentrantExecutor().worker;
+        assertSame(rejected, assertThrows(RejectedExecutionException.class,
+                () -> worker.start(now, () -> now, true, false)));
+        assertTrue(worker.busy());
+        assertNull(worker.start(now, () -> now, true, false));
+        assertEquals(1, core.size());
+        assertEquals(1, reads);
+        core.remove().run();
+        assertEquals(2, reads);
+        assertFalse(worker.busy());
+    }
+
+    @Test
     void rejectedOldRunnableCannotReadOrReleaseNewSlot() {
         var worker = new SamplingLane(new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, reads)),
                 null, task -> {
