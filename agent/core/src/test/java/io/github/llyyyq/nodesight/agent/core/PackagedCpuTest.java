@@ -8,10 +8,15 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.sql.Driver;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -36,9 +41,6 @@ class PackagedCpuTest {
     @Test
     @Timeout(120)
     void d01ToD04PackagedCpuLifecycle() throws Exception {
-        Path data = temp.resolve("agent");
-        Path jar = ROOT.resolve("agent/windows/target/nodesight-agent-windows.jar");
-        assertTrue(Files.isRegularFile(jar), "Build Windows agent first");
         Path certificate = generateCertificate();
         Process agent = null;
         String id;
@@ -48,19 +50,8 @@ class PackagedCpuTest {
             try (var center = new Center(0)) {
                 String url = center.line();
                 port = Binding.target(url).getPort();
-                // 仅用测试输入替代交互终端，仍走实际兑换和凭据落盘。
-                Agent.bind(data, url, certificate, "windows", () -> "YES", () -> {
-                    try {
-                        var code = Pattern.compile("\\bcode=(\\S+)").matcher(center.command("issue cpu-test"));
-                        assertTrue(code.find(), "Invitation not issued");
-                        return code.group(1).toCharArray();
-                    } catch (Exception failure) {
-                        throw new AssertionError("Invitation unavailable");
-                    }
-                });
-                id = Binding.load(data).deviceId();
-                agent = launch(BIN.resolve("java.exe").toString(), "-jar", jar.toString(), "run", data.toString())
-                        .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+                id = bind(center, url, certificate);
+                agent = runAgent();
                 center.await("list", row -> row.contains(id) && row.contains("ONLINE"), "first heartbeat");
                 String history = "history " + id + " 15";
                 assertFalse(center.command(history).contains("error invalid command"),
@@ -97,6 +88,126 @@ class PackagedCpuTest {
                 stop(agent);
             }
         }
+    }
+
+    private String bind(Center center, String url, Path certificate) throws Exception {
+        Path data = temp.resolve("agent");
+        // 仅用测试输入替代交互终端，仍走实际兑换和凭据落盘。
+        Agent.bind(data, url, certificate, "windows", () -> "YES", () -> {
+            try {
+                var code = Pattern.compile("\\bcode=(\\S+)").matcher(center.command("issue cpu-test"));
+                assertTrue(code.find(), "Invitation not issued");
+                return code.group(1).toCharArray();
+            } catch (Exception failure) {
+                throw new AssertionError("Invitation unavailable");
+            }
+        });
+        return Binding.load(data).deviceId();
+    }
+
+    private Process runAgent() throws IOException {
+        Path jar = ROOT.resolve("agent/windows/target/nodesight-agent-windows.jar");
+        assertTrue(Files.isRegularFile(jar), "Build Windows agent first");
+        return launch(BIN.resolve("java.exe").toString(), "-jar", jar.toString(), "run", "agent")
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+    }
+
+    @Test
+    @Timeout(75)
+    void shortPauseRequiresFullInterval() throws Exception {
+        var cert = generateCertificate();
+        try (var center = new Center(0)) {
+            String id = bind(center, center.line(), cert);
+            Process agent = runAgent();
+            try {
+                String query = "history " + id + " 15";
+                center.await("list", PackagedCpuTest::fresh, "first CPU");
+                center.change("pause", id);
+                var baseline = history(center.command(query));
+                assertEquals(1, baseline.size());
+                var prior = baseline.keySet().iterator().next();
+                Thread.sleep(1000);
+                Instant resume = Instant.now();
+                center.change("resume", id);
+                center.await(query, rows -> {
+                    var keys = history(rows).keySet();
+                    assertTrue(keys.contains(prior));
+                    for (var row : rows.lines().filter(r -> r.contains("sessionId=")).toList()) {
+                        String seq = field(row, "sequence");
+                        assertTrue(prior.session().equals(field(row, "sessionId")), "Unexpected takeover");
+                        if (!seq.equals(prior.sequence())) {
+                            assertTrue(Long.parseLong(seq) > Long.parseLong(prior.sequence()));
+                            var elapsed = Duration.between(resume, Instant.parse(field(row, "sampledAt")));
+                            assertTrue(elapsed.compareTo(Duration.ofSeconds(5)) >= 0,
+                                    () -> "Sample too early after resume (ms): " + elapsed.toMillis());
+                            if (sample(row)) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }, "post-resume CPU");
+            } finally {
+                stop(agent);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(75)
+    void firstHeartbeatWriteFailureRetries() throws Exception {
+        var cert = generateCertificate();
+        try (var center = new Center(0); var loader = centerLibraries()) {
+            String id = bind(center, center.line(), cert);
+            var driver = (Driver) loader.loadClass("org.sqlite.JDBC").getConstructor().newInstance();
+            String db = "jdbc:sqlite:" + temp.resolve("center/nodesight.db");
+            try (var connection = driver.connect(db, new java.util.Properties());
+                 var sql = connection.createStatement()) {
+                sql.execute("PRAGMA busy_timeout=1500");
+                sql.execute("CREATE TABLE attempts (hit INTEGER)");
+                // FAIL 保留触发器已写的标记，同时拒绝这次心跳更新。
+                sql.execute("""
+                        CREATE TRIGGER fail_first BEFORE UPDATE OF last_heartbeat ON devices
+                        WHEN OLD.last_heartbeat IS NULL BEGIN
+                            INSERT INTO attempts VALUES (1);
+                            SELECT RAISE(FAIL, 'temporary failure');
+                        END
+                        """);
+                Process agent = runAgent();
+                try {
+                    center.await("list", row -> {
+                        assertTrue(row.contains(id) && row.contains("lastHeartbeatAt=-")
+                                && !row.contains("ONLINE"), "Failed heartbeat marked online");
+                        try (var result = sql.executeQuery("SELECT 1 FROM attempts LIMIT 1")) {
+                            return result.next();
+                        } catch (java.sql.SQLException failure) {
+                            throw new AssertionError("Cannot check fault marker");
+                        }
+                    }, "first write fault");
+                    assertTrue(center.command("list").contains("heartbeatStatus=WAITING_FOR_HEARTBEAT"));
+                    sql.execute("DROP TRIGGER fail_first");
+                    assertFalse(agent.waitFor(2, TimeUnit.SECONDS),
+                            "First heartbeat write failed, stayed offline, but agent exited instead of retrying");
+                    center.await("list", row -> row.contains("ONLINE") && fresh(row), "automatic recovery");
+                    assertTrue(agent.isAlive());
+                    center.change("revoke", id);
+                    assertTrue(agent.waitFor(12, TimeUnit.SECONDS));
+                    assertEquals(1, agent.exitValue());
+                } finally {
+                    stop(agent);
+                }
+            }
+        }
+    }
+
+    private URLClassLoader centerLibraries() throws IOException {
+        var urls = new java.util.ArrayList<URL>();
+        try (var jars = Files.newDirectoryStream(ROOT.resolve("center/target/lib"), "*.jar")) {
+            for (var jar : jars) {
+                urls.add(jar.toUri().toURL());
+            }
+        }
+        return new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader());
     }
 
     private void awaitPausedHeartbeat(Center center) throws Exception {
