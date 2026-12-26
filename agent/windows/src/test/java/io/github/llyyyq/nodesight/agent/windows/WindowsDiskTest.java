@@ -37,7 +37,9 @@ class WindowsDiskTest {
     @Test
     @EnabledOnOs(OS.WINDOWS)
     @EnabledIfSystemProperty(named = "nodesight.localDisk", matches = "true")
-    void systemVolume() {
+    void systemVolume() throws java.io.IOException {
         assertTrue(WindowsDisk.system().sample() instanceof Value);
+        var target = WindowsDisk.bindSystem();
+        assertTrue(WindowsDisk.reopen(target).sample() instanceof Value);
     }
 }

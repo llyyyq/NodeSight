@@ -8,6 +8,9 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
 import java.util.function.Supplier;
+import java.util.UUID;
+import java.util.List;
+import java.nio.ByteOrder;
 
 import static io.github.llyyyq.nodesight.agent.linux.LinuxDisk.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -140,13 +143,103 @@ class LinuxVolumeSnapshotTest {
         store.check(1, 1, 1);
     }
 
+    private static final UUID FS = new UUID(1, 2);
+    private static final Identity REBOOT = new Identity(new Mount(90, 2050, "/", "ext4", "/dev/new"), 2);
+
+    @Test
+    void d01ReopenAllowsRenumberingButPinsRunningMount() throws Exception {
+        var store = new PathStore(Change.NONE);
+        Target target = store.disk().bindTarget(store);
+        assertEquals("/data", target.mountPoint());
+        assertEquals("/", target.mountRoot());
+        assertEquals(FS, target.fileSystemUuid());
+        assertFalse(target.toString().contains(FS.toString()));
+        store.path = REBOOT;
+        var running = store.disk().openTarget(target, store);
+        assertEquals(COMPLETE_A, running.sample());
+        store.path = A;
+        assertInstanceOf(DiskSampler.Missing.class, running.sample());
+        store.path = REBOOT;
+        assertInstanceOf(DiskSampler.Missing.class, running.sample());
+        assertEquals(COMPLETE_A, store.disk().openTarget(target, store).sample());
+    }
+
+    @Test
+    void d02MissingMountParentFallbackAndPermissionRecovery() throws Exception {
+        var store = new PathStore(Change.NONE);
+        var saved = store.disk().bindTarget(store);
+        store.path = null;
+        assertThrows(IOException.class, () -> store.disk().bindTarget(store));
+        var running = store.disk().openTarget(saved, store);
+        assertInstanceOf(DiskSampler.Missing.class, running.sample());
+        store.path = A;
+        store.hideDescriptor = true;
+        assertEquals(DiskSampler.Missing.DENIED, running.sample());
+        store.hideDescriptor = false;
+        assertEquals(COMPLETE_A, running.sample());
+        for (var wrong : new Identity[]{B, new Identity(A.mount(), 3),
+                new Identity(new Mount(35, 2049, "/sub", "ext4", "/dev/a"), 2),
+                new Identity(new Mount(35, 2049, "/", "xfs", "/dev/a"), 2)}) {
+            store.path = wrong;
+            assertInstanceOf(DiskSampler.Missing.class, store.disk().openTarget(saved, store).sample());
+        }
+        assertEquals(store.opens, store.closes);
+    }
+
+    @Test
+    void d01UuidAndUniqueCurrentMappingAreMandatory() throws Exception {
+        var store = new PathStore(Change.NONE);
+        var saved = store.disk().bindTarget(store);
+        store.uuid = new UUID(2, 3);
+        assertInstanceOf(DiskSampler.Missing.class, store.disk().openTarget(saved, store).sample());
+        store.uuid = new UUID(0, 0);
+        assertThrows(IOException.class, () -> store.disk().bindTarget(store));
+        store.uuid = FS;
+        store.claims = List.of("b8:1", "b8:2");
+        assertThrows(IOException.class, () -> store.disk().bindTarget(store));
+        assertInstanceOf(DiskSampler.Missing.class, store.disk().openTarget(saved, store).sample());
+        assertFalse(LinuxDisk.unique(2049, 2050, 2049, List.of("b8:1")));
+        assertFalse(LinuxDisk.unique(2049, 2049, 2050, List.of("b8:1")));
+        assertFalse(LinuxDisk.unique(2049, 2049, 2049, List.of("b8:2")));
+        assertFalse(LinuxDisk.unique(2049, 2049, 2049, List.of()));
+        assertEquals(store.opens, store.closes);
+    }
+
+    @Test
+    void d02ObservedReplacementDuringReadInvalidatesInstance() throws Exception {
+        var store = new PathStore(Change.NONE);
+        var saved = store.disk().bindTarget(store);
+        var running = store.disk().openTarget(saved, store);
+        assertEquals(COMPLETE_A, running.sample());
+        store.change = Change.PERSISTENT;
+        assertInstanceOf(DiskSampler.Missing.class, running.sample());
+        store.change = Change.NONE;
+        store.path = A;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        assertEquals(COMPLETE_A, store.disk().openTarget(saved, store).sample());
+        assertEquals(store.opens, store.closes);
+    }
+
+    @Test
+    void d01ExactMountRootAndPointAreDistinct() throws Exception {
+        var store = new PathStore(Change.NONE);
+        store.path = new Identity(new Mount(35, 2049, "/dir\\040one", "ext4", "/dev/a"), 2);
+        var target = store.disk().bindTarget(store);
+        assertEquals("/dir one", target.mountRoot());
+        assertEquals("/data", target.mountPoint());
+        var elsewhere = new Target("/elsewhere", target.mountRoot(), "ext4", 2, FS);
+        assertInstanceOf(DiskSampler.Missing.class, store.disk().openTarget(elsewhere, store).sample());
+        assertThrows(IllegalArgumentException.class, () -> new Target("/data/..", "/", "ext4", 2, FS));
+        assertThrows(IllegalArgumentException.class, () -> new Target("/data", "/", "ext4", 2, null));
+    }
+
     private enum Change { NONE, AT_OPEN, PERSISTENT, TEMPORARY }
 
     private static final Identity A = new Identity(new Mount(35, 2049, "/", "ext4", "/dev/a"), 2);
     private static final Identity B = new Identity(new Mount(36, 2050, "/", "ext4", "/dev/b"), 3);
 
-    private static final class PathStore implements Access, LinuxVolume.LibC {
-        private final Change change;
+    private static final class PathStore implements Access, LinuxVolume.LibC, Mapping {
+        private Change change;
         private Supplier<LinuxVolume.LibC> loader = () -> this;
         private Identity path = A;
         private Identity opened;
@@ -161,8 +254,30 @@ class LinuxVolumeSnapshotTest {
             this.change = change;
         }
 
+        private UUID uuid = FS;
+        private List<String> claims;
+
+        LinuxDisk disk() {
+            return new LinuxDisk("/data", this, loader);
+        }
+
         DiskSampler sampler() {
-            return new DiskSampler(new LinuxDisk("/data", this, loader));
+            return new DiskSampler(disk());
+        }
+
+        public boolean matches(Mount mount, UUID id) {
+            long device = mount.device();
+            return id.equals(uuid) && LinuxDisk.unique(device, device, device,
+                    claims != null ? claims : List.of(device == 2049 ? "b8:1" : "b8:2"));
+        }
+
+        public int ioctl(int fd, long request, Memory data) {
+            assertEquals(17, fd);
+            assertEquals(0x80111500L, request);
+            data.setByte(0, (byte) 16);
+            data.getByteBuffer(1, 16).order(ByteOrder.BIG_ENDIAN)
+                    .putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits());
+            return 0;
         }
 
         void check(int opens, int stats, int closes) {
@@ -192,7 +307,9 @@ class LinuxVolumeSnapshotTest {
                 path = B;
             }
             opened = path;
-            path = A;
+            if (change == Change.AT_OPEN) {
+                path = A;
+            }
             return 17;
         }
 
@@ -217,14 +334,14 @@ class LinuxVolumeSnapshotTest {
             }
             data.setLong(0, 4096);
             data.setLong(8, overflow ? Long.MAX_VALUE : 1);
-            data.setLong(16, opened == A ? 100 : 50);
+            data.setLong(16, opened != B ? 100 : 50);
             // 与红测同一交错：总量已取，获取可用量期间路径指向 B，描述符仍指向打开的卷。
             if (change == Change.PERSISTENT || change == Change.TEMPORARY) {
                 path = B;
             }
             visibleAvailable = path == A ? 80 : 20;
-            data.setLong(24, opened == A ? 90 : 30);
-            data.setLong(32, opened == A ? 80 : 20);
+            data.setLong(24, opened != B ? 90 : 30);
+            data.setLong(32, opened != B ? 80 : 20);
             if (change == Change.TEMPORARY) {
                 path = A;
             }
