@@ -54,6 +54,24 @@ class DiskSamplerTest {
     }
 
     @Test
+    void failedFinalCheckDoesNotLockFirstObservation() {
+        var expectedKeys = new java.util.ArrayList<String>();
+        var volume = new Volume() {
+            @Override
+            public String identity(String expected) {
+                expectedKeys.add(expected);
+                return expectedKeys.size() == 2 ? null : id;
+            }
+        };
+        var sampler = DiskSampler.reopen(volume);
+        assertEquals(Missing.UNKNOWN_TARGET, sampler.sample());
+        volume.id = "second";
+        assertInstanceOf(Value.class, sampler.sample());
+        assertInstanceOf(Value.class, sampler.sample());
+        assertEquals(java.util.Arrays.asList(null, "first", null, "second", "second", "second"), expectedKeys);
+    }
+
+    @Test
     void d02InvalidBytes() {
         assertThrows(IllegalArgumentException.class, () -> new Value(0, 0));
         assertThrows(IllegalArgumentException.class, () -> new Value(1, -1));

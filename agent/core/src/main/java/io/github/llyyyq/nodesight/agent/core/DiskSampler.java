@@ -6,11 +6,20 @@ import java.nio.file.AccessDeniedException;
 public final class DiskSampler {
     public interface Source {
         String identity() throws IOException;
+
+        /** 入口传已锁定身份，末检传本轮身份。允许来源在后续查询前识别冲突。 */
+        default String identity(String expected) throws IOException {
+            return identity();
+        }
+
         Value capacity(String identity) throws IOException;
     }
 
     /** 来源在读取期间已明确观察到实例改变，区别于暂时无法读取。 */
     public static final class TargetChangedException extends IOException {}
+
+    /** 当轮无法确认身份，保留此前锁定的实例。 */
+    public static final class IdentityUnavailableException extends IOException {}
 
     public sealed interface Sample permits Value, Missing {}
 
@@ -63,15 +72,19 @@ public final class DiskSampler {
             return selectionFailure;
         }
         try {
-            String current = source.identity();
+            String current = source.identity(selected);
             if (current == null || current.isBlank()) {
-                return selected == null ? Missing.UNKNOWN_TARGET : Missing.TARGET_CHANGED;
+                return unavailable();
             }
             if (selected != null && !selected.equals(current)) {
                 return changed();
             }
             Value value = source.capacity(current);
-            if (!current.equals(source.identity())) {
+            String after = source.identity(current);
+            if (after == null || after.isBlank()) {
+                return unavailable();
+            }
+            if (!current.equals(after)) {
                 return changed();
             }
             if (value == null) {
@@ -79,6 +92,8 @@ public final class DiskSampler {
             }
             selected = current;
             return value;
+        } catch (IdentityUnavailableException unavailable) {
+            return unavailable();
         } catch (TargetChangedException changed) {
             return changed();
         } catch (IOException | SecurityException | UnsupportedOperationException | LinkageError error) {
@@ -86,6 +101,10 @@ public final class DiskSampler {
         } catch (IllegalArgumentException | ArithmeticException invalid) {
             return Missing.INVALID_DATA;
         }
+    }
+
+    private Missing unavailable() {
+        return selected == null ? Missing.UNKNOWN_TARGET : Missing.TARGET_CHANGED;
     }
 
     private Missing changed() {

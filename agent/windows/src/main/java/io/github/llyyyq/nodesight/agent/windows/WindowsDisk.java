@@ -108,7 +108,10 @@ public final class WindowsDisk implements DiskSampler.Source {
     @Override
     public DiskSampler.Value capacity(String identity) throws IOException {
         var target = probe.current(drive);
-        if (target == null || !identity.equals(key(target)) || expected != null && !expected.equals(target)) {
+        if (target == null) {
+            throw new DiskSampler.IdentityUnavailableException();
+        }
+        if (!identity.equals(key(target)) || expected != null && !expected.equals(target)) {
             throw new DiskSampler.TargetChangedException();
         }
         return probe.capacity(target.volumeGuid());
