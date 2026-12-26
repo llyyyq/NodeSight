@@ -12,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +43,7 @@ class PackagedCpuTest {
         Process agent = null;
         String id;
         int port;
+        Map<Key, Boolean> beforeRestart;
         try {
             try (var center = new Center(0)) {
                 String url = center.line();
@@ -65,19 +68,25 @@ class PackagedCpuTest {
                 center.await("list", PackagedCpuTest::fresh, "first CPU");
                 center.await(history, PackagedCpuTest::sample, "CPU history");
                 center.change("pause", id);
+                var paused = history(center.command(history));
+                assertFalse(paused.isEmpty(), "Missing pause baseline");
                 center.await("list", row -> row.contains("PAUSED"), "pause");
-                awaitPausedHeartbeat(center);
-                long paused = samples(center.command(history));
-                awaitPausedHeartbeat(center);
-                assertTrue(samples(center.command(history)) == paused, "CPU reported during pause");
+                for (int i = 0; i < 2; i++) {
+                    awaitPausedHeartbeat(center);
+                    assertTrue(history(center.command(history)).keySet().equals(paused.keySet()),
+                            "History changed during pause");
+                }
                 center.change("resume", id);
-                center.await(history, rows -> samples(rows) > paused, "new CPU after resume");
+                center.await(history, rows -> history(rows).size() > paused.size(), "new CPU after resume");
                 center.await("list", PackagedCpuTest::fresh, "fresh after resume");
+                beforeRestart = history(center.command(history));
                 center.quit();
             }
             try (var center = new Center(port)) {
                 assertTrue(port == Binding.target(center.line()).getPort());
                 center.await("list", row -> row.contains(id) && row.contains("ONLINE") && fresh(row), "reconnect");
+                center.await("history " + id + " 15", rows -> restarted(beforeRestart, history(rows)),
+                        "retained history and new session gap");
                 center.change("revoke", id);
                 assertTrue(agent.waitFor(12, TimeUnit.SECONDS), "Agent did not stop after revocation");
                 assertEquals(1, agent.exitValue());
@@ -100,8 +109,51 @@ class PackagedCpuTest {
         }, "heartbeat during pause");
     }
 
-    private static long samples(String rows) {
-        return rows.lines().filter(PackagedCpuTest::sample).count();
+    private record Key(String session, String sequence) {}
+
+    private static String field(String row, String name) {
+        var match = Pattern.compile("(?:^|\\s)" + name + "=(\\S+)").matcher(row);
+        assertTrue(match.find(), "Missing history field " + name);
+        return match.group(1);
+    }
+
+    private static Map<Key, Boolean> history(String response) {
+        var points = new HashMap<Key, Boolean>();
+        String count = field(response, "samples");
+        for (String row : response.lines().toList()) {
+            assertFalse(row.stripLeading().startsWith("error"), "History query failed");
+            if (row.contains("sessionId=")) {
+                var key = new Key(field(row, "sessionId"), field(row, "sequence"));
+                assertTrue(key.sequence().matches("[1-9][0-9]*"), "Invalid sequence");
+                assertNull(points.put(key, "true".equals(field(row, "gap"))), "Duplicate history key");
+            }
+        }
+        assertTrue(count.equals(Integer.toString(points.size())), "Incomplete history response");
+        return points;
+    }
+
+    private static boolean restarted(Map<Key, Boolean> old, Map<Key, Boolean> current) {
+        return current.keySet().containsAll(old.keySet()) && current.keySet().stream()
+                .anyMatch(key -> key.sequence().equals("1") && current.get(key)
+                        && old.keySet().stream().noneMatch(previous -> previous.session().equals(key.session())));
+    }
+
+    @Test
+    void historyEvidence() {
+        String first = "sequence=1 gap=false sessionId=a\n";
+        String missing = "sessionId=a missing=NO_INTERVAL sequence=2 gap=false\n";
+        String next = "gap=true sequence=1 sessionId=b\n";
+        var old = history("samples=1\n" + first);
+        assertFalse(old.keySet().equals(history("samples=2\n" + first + missing).keySet()));
+        for (String bad : new String[]{"", "error storage unavailable", "samples=1", "samples=0\nerror"}) {
+            assertThrows(AssertionError.class, () -> history(bad));
+        }
+        assertFalse(restarted(old, history("samples=1\n" + next)));
+        assertFalse(restarted(old, history("samples=2\n" + first + missing)));
+        String both = "samples=2\n" + first + next;
+        assertFalse(restarted(old, history(both.replace("gap=true", "gap=false"))));
+        assertFalse(restarted(old, history(both.replace("sequence=1 sessionId=b", "sequence=2 sessionId=b"))));
+        assertTrue(restarted(old, history(both)));
     }
 
     private static boolean fresh(String rows) {
