@@ -1,6 +1,6 @@
 # NodeSight Center
 
-中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定、WSS 心跳和整机 CPU 指标。开发版还支持[可选内存采集](../agent/README.md#可选的内存采集)。所有者通过启动进程的本机终端管理设备、查询当前值和历史。M1a-3a 增加[中心健康查询](#查看中心健康)。
+中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定、WSS 心跳和[主机指标](#主机指标展示)。所有者通过启动进程的本机终端管理设备、查询当前值和历史，使用 `health` [查看中心健康](#查看中心健康)。
 
 ## 构建与运行
 
@@ -96,7 +96,7 @@ $keys = Join-Path $homeDir 'center.p12'
 
 中心启动时为缺少授权编号的历史表增加 `epoch` 列，旧点按原会话的编号 1 保留，去重键不变。旧版没有记录的暂停边界无法追溯。升级后产生的样本会保留授权编号，重启后仍可识别短暂停留下的断点。
 
-M1a-2 开发版会在启动时为原表增加内存总量、可用量和缺失原因三列。旧记录保持原样，空列表示当时没有上报内存。升级前先正常停机并备份数据目录，升级中心后再启动配套采集端。原 CPU 绑定可继续使用。
+M1a-2 增加内存总量、可用量和缺失原因三列。M1a-3b 候选在同一张表增加磁盘、网卡收发和 TCP 的九列。启动时在同一事务内补齐缺少的列。[早期 CPU 库升级验证](../MEMORY.md#早期-cpu-库直接升级)覆盖从 8 列直接升级至 21 列并再次打开。旧样本的新增指标列为空，表示当时没有上报，不能据此推断读数为零或采集失败。升级不会给原 CPU 绑定增加采集权限。
 
 ### 查看 CPU 指标
 
@@ -123,6 +123,16 @@ M1a-2 开发版会在启动时为原表增加内存总量、可用量和缺失�
 
 例如上一条完整读数在 5 秒前到达，这次只读到总量，`list` 仍可能显示 `memoryStatus=FRESH`，同时显示 `memoryUsedPercent=-`。前者描述上次完整读数，后者是本次采样的结果。查历史可以分别看到两条记录。
 
+### 主机指标展示
+
+中心按绑定范围显示 CPU、内存、磁盘、网卡和 TCP，分别为网卡接收和发送速率维护有效时间，因此共有六条序列。详见[授权与历史断点复验](../MEMORY.md#五项指标展示复审)、[五项联合复验](../MEMORY.md#五项联合复验)。Windows 手测版 `9b1d416` 仅含 CPU。
+
+先用 `list` 找到目标设备。磁盘显示总量和当前用户可用字节数，配额和保留空间会影响可用量，因此不推算占用率。网卡按收、发两个方向分别显示字节每秒。TCP 显示整机处于 ESTABLISHED 状态的连接数。
+
+- 先看各项状态。`NOT_ENABLED` 表示未授权，`MISSING` 表示尚无有效读数。`FRESH` 和 `STALE` 描述最近一次有效读数。最新帧省略整项时，数值与原因均显示 `-`，该项的有效时间保持不变。
+- 例如，设备在线且最近一次有效接收速率距今 5 秒。若本次接收计数重置，`networkRxBytesPerSec=-` 和 `networkRxMissing=NO_INTERVAL` 可以与 `networkRxStatus=FRESH` 同时出现。同期的 `networkTxBytesPerSec=0.0` 是有效读数。
+- 用 `history <deviceId> 15` 查看最近 15 分钟。上述缺失点与下一个有效点均标记 `networkRxGap=true`。若发送方向持续有值且没有其他断档条件，`networkTxGap=false`。各项时间和断点字段见[存储和展示边界](../contracts/README.md#存储和展示边界)。
+
 ## 开发与验证
 
 - [中心构建文件](pom.xml)配置 JAR 清单和运行库复制。[命令行入口](src/main/java/io/github/llyyyq/nodesight/center/NodeSightCenter.java)负责启动和退出，[入口测试](src/test/java/io/github/llyyyq/nodesight/center/NodeSightCenterTest.java)覆盖参数、独占目录与停机。
@@ -130,13 +140,21 @@ M1a-2 开发版会在启动时为原表增加内存总量、可用量和缺失�
 
 ### 双设备隔离测试
 
-在 M1a-2 的完整仓库根目录执行。此项需要与采集端共用的 `contracts/examples/metric-v2-memory.json`。默认构建跳过 60 秒的负载用例，单独执行时在测试报告中确认 `d06DuplicateFloodKeepsBothDevicesOnlineAndEveryNormalPointVisible` 已运行。
+在完整仓库根目录执行。自 `0b21004` 起，正常端使用 `contracts/examples/metric-v2-full.json` 构造五项样本。M1a-2 和 M1a-3a 使用 CPU 与内存联合样例。默认构建跳过 60 秒用例，单独启用后在 Surefire 报告中确认 `d06DuplicateFloodKeepsBothDevicesOnlineAndEveryNormalPointVisible` 已实际运行。
 
 ```powershell
-.\mvnw.cmd -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,MemoryIntegrationTest,CpuHistoryTest" test
+.\mvnw.cmd -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,HostRestartTest,MemoryIntegrationTest,CpuHistoryTest,HostMetricsTest" test
 ```
 
-两台同名设备用不同绑定连接临时回环中心。一端每秒重复发送同一个 CPU 样本两次，另一端每 5 秒发送一条 CPU 与内存联合样本。按 [D06](../docs/requirements.md#91-m1a--设备和数据) 检查重复入库、心跳和逐点可见性。输出中的 `worstUs` 是正常端从发送前到收到回执并完成 `list` 与 `history` 查询的最大耗时，单位为微秒。样本由测试构造，真实采集程序另见[发行包联调](../agent/README.md#联合上报验证)。
+`HostRestartTest` 从 `47eb2dd` 起单独覆盖同一 JVM 内的服务重开。使用原凭据重新连接后，首拍应使设备在线，六路实时状态仍为 `MISSING`。第一个新点和第二个新点都应可查，只有第一个新点的六条曲线同时断开。核对[中心组合报告](../MEMORY.md#中心组合独立复验)时，区分整条长测耗时、负载窗口和逐点可见时间。
+
+两台同名设备通过不同绑定连接临时回环中心。计时前双方各确认一次心跳，A 先写入一个 CPU 样本。按 [D06](../docs/requirements.md#91-m1a--设备和数据)，随后 60 秒内核对以下结果。
+
+- A 每 500 毫秒重发一次，120 次均判重复。原点接收时间不变，历史不增，CPU 如期过期。
+- B 从第 4 秒到第 59 秒每 5 秒发送一个新样本，共 12 个。逐条核对回执的会话和序号。`list` 不含样本序号，用当轮可区分的读数核对同一设备行中的 CPU、内存、磁盘、网卡接收、网卡发送和 TCP，六条序列都应为 `FRESH`。`history` 按会话和序号查同一行，连续样本不应出现断点。
+- 两端在窗口内各再确认 6 次心跳，保持在线。检查正常端零丢点、两端零丢弃和中心健康统计。24 小时过期边界另用可控时钟验证。
+
+`visibilityUs` 记录 B 各点从发送前到收到回执并完成进程内 `list` 和 `history` 两次查询的耗时，向上取整到微秒。`worstUs` 取其中最大值。每一点都须在 5 秒内可查。这个时间包含回环通信和查询，与 [health 的中心处理延迟](#查看中心健康)分开解读。样本由测试构造，实际采集程序另见[发行包联调](../agent/README.md#联合上报验证)。
 
 ## 心跳与会话隔离
 

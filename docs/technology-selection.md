@@ -65,11 +65,20 @@ CPU 与内存共用一条样本，采用单写线程、逐点事务。提交后�
 - Linux 限支持列表内的本地文件系统，挂载源须以 `/dev/` 开头，按精确挂载点选卷。暂不支持 overlay。短暂换卷的处理见 [Linux 卷容量读取](#linux-卷容量读取)。
 - 双栈 TCP 共用 1500 毫秒预算。Windows 用 `GetTcpTable` 和 `GetTcp6Table` 读取基础表，每栈最多尝试 3 次，缓冲区上限 8 MiB。只计[状态为 5](https://learn.microsoft.com/en-us/windows/win32/api/tcpmib/ns-tcpmib-mib_tcp6row) 的连接。Linux 限当前网络命名空间，每表最多 32 MiB，每行最多 4096 字节，只计状态 `01`。依据内核 [IPv4](https://github.com/torvalds/linux/blob/master/net/ipv4/tcp_ipv4.c) 和 [IPv6](https://github.com/torvalds/linux/blob/master/net/ipv6/tcp_ipv6.c) 的输出格式，流式检查前 10 列，允许时钟字段超过 8 位和可选尾部变化。必需字段损坏时整表作废。缺少 `tcp6` 表时还须确认 IPv6 模块已禁用才能只计 IPv4。预算到期后丢弃迟到结果，同步系统调用可能仍在运行。
 
+**网卡速率离线验证**　M1a-3b 首批候选按明确目标读取计数。Windows 从同一条 `GetIfEntry2` 记录核对索引、LUID 和 GUID。Linux 从 `/sys/class/net` 定位网卡，用已打开的 `SecureDirectoryStream` 相对读取 `statistics/rx_bytes` 与 `statistics/tx_bytes`。读取前后核对网卡索引、目录位置和文件标识。两次计数读取各自可能失败，不保证同一瞬间取值。
+
+收发方向分别按无符号 64 位计数求差，再除以实际单调时间间隔。一个方向倒退时只让该方向缺一段。目标变化或时间间隔无效时丢弃双向基准。只有原卡身份再次匹配时才可恢复，第一组计数仅用于建立新基准。
+
+**按记录重新识别网卡（M1a-3b 候选）**　`0b4b10c` 增加平台适配器的 `bind(name)` 与 `reopen(target)`。前者验证当前选择并返回本机目标记录，后者到首次采样时才访问接口。两端[模拟输入复审](../MEMORY.md#网卡目标识别复审)通过，尚待实机复核和[本机绑定集成](architecture.md#采集目标识别)。
+
+- Windows 用 `GetIfTable2` 按别名选择，释放表后只保留 LUID、GUID、接口类型和永久地址。永久地址保存为小写连续十六进制，系统报告长度为零时保存空串。重新读取时仍须逐项相同，不能忽略地址变化。
+- Linux 按同名接口、类型和永久地址核对。地址保存为冒号分隔的小写十六进制。地址来源无法确认、仅有随机地址或手动设置的地址时拒选。接口目录位置和索引仅用于判断能否沿用上轮计数。
+
 | 位置 | 采集办法 | 限制开销与误判 |
 |---|---|---|
 | Windows 主机 | 通过 [JNA](https://github.com/java-native-access/jna) 调用 [GetSystemTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemtimes)、内存状态、卷容量及 [GetIfEntry2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getifentry2) 计数器。 | 内核时间已含空闲时间，算 CPU 忙碌率时只扣一次。网卡切换、计数回绕或缺少前值时留空。计划在用户启用 TCP 后每 5 秒统计双栈已建立连接数。超过 64 个逻辑处理器时单组时间不可当作整机值，无法汇总则标受限。 |
 | Windows 排障 | 用进程快照和[创建时间](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)确认实例。按 IPv4、IPv6 分别读取 [GetExtendedTcpTable](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable) 的 `TCP_TABLE_OWNER_PID_ALL` 表。 | 诊断窗口内每秒取快照，复用缓冲区，按已确认分支过滤。只在本机保留两轮。短连接可能漏采，PID 复用需分段，权限不足或采样中断显示未知。 |
-| Linux 主机 | 从 [procfs](https://docs.kernel.org/filesystems/proc.html) 读 CPU、内存和网卡计数，卷容量须从同一已核验的挂载读取。首版流式读取本机 [tcp 与 tcp6](https://docs.kernel.org/networking/proc_net_tcp.html)，只计 `ESTABLISHED`。 | 不为每个采样点启动外部命令。只承诺当前主机网络命名空间的视角。内核已建议迁到 [SOCK_DIAG](https://man7.org/linux/man-pages/man7/sock_diag.7.html)，表扫描超过预算或接口不可用时优先替换。 |
+| Linux 主机 | 从 [procfs](https://docs.kernel.org/filesystems/proc.html) 读 CPU 和内存，从 `sysfs` 读取选定网卡的计数，卷容量须从同一已核验的挂载读取。首版流式读取本机 [tcp 与 tcp6](https://docs.kernel.org/networking/proc_net_tcp.html)，只计 `ESTABLISHED`。 | 不为每个采样点启动外部命令。只承诺当前主机网络命名空间的视角。内核已建议迁到 [SOCK_DIAG](https://man7.org/linux/man-pages/man7/sock_diag.7.html)，表扫描超过预算或接口不可用时优先替换。 |
 | Linux 联合检查 | 只在已授权窗口内核对预设服务的监听及关联进程可见性。 | 端口已监听与业务成功分别表示。关联进程不可读时保留已确认的监听事实，不接受远程命令或任意探测目标。 |
 
 **本机管理页。** Windows 使用系统托盘、默认浏览器和 [JDK HttpServer](https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpServer.html)。仅绑定 `127.0.0.1` 动态端口。托盘发起授权时显示短时一次性配对码，页面经 POST 兑换内存令牌，限次使用，凭据不进 URL。校验 Host，写请求再校验 Origin，禁止跨源读取。敏感接口逐次核验令牌并禁缓存。复制地址无法继承权限，关闭页面不停止采样，重开需重新授权，退出时全部失效。按 [C03、C04](requirements.md#92-m1b--告警和本机排障) 复验。
@@ -87,6 +96,12 @@ CPU 与内存共用一条样本，采用单写线程、逐点事务。提交后�
 1. 每轮只读打开目录，核对描述符的[挂载 ID](https://man7.org/linux/man-pages/man5/proc_pid_fdinfo.5.html)、设备号、挂载根 inode 和预选挂载记录。上游 Linux 自 3.15 提供 `fdinfo` 的 `mnt_id` 字段。以实际能否取得并核实这些信息为准，缺字段、目标变化或身份无法确认时报告缺失。
 2. 在同一描述符上调用一次 [fstatvfs](https://man7.org/linux/man-pages/man3/statvfs.3.html)。按 [glibc 字段布局](https://github.com/bminor/glibc/blob/master/sysdeps/unix/sysv/linux/bits/statvfs.h)，总量为 `f_frsize × f_blocks`，可用量为 `f_frsize × f_bavail`。校验范围及乘法溢出。核对目标仍有效后才接受读数。调用失败时不回退到两次路径查询。
 3. 每个成功打开的描述符只关闭一次，包括失败路径，不跨采样周期持有。[挂载 ID 在卸载后可复用](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)，仅用于运行期核对。跨重启识别另见[本机目标授权](architecture.md#后续三项能力)。
+
+**持久选卷（M1a-3b 候选）**　普通容量读取只在当前采样器内固定目标。按绑定记录再次打开时，Linux 当前只支持可核验的本地 ext4 挂载点。即使普通读取成功，也要单独核对以下条件。
+
+- 文件系统须能在已打开的目录描述符上通过 [`FS_IOC_GETFSUUID`](https://raw.githubusercontent.com/torvalds/linux/v6.10/fs/ioctl.c) 返回 16 字节非零 UUID。适配器按[内核结构](https://raw.githubusercontent.com/torvalds/linux/master/include/uapi/linux/fs.h)读取长度和标识。上游 Linux 6.10 的 [ext4 实现](https://raw.githubusercontent.com/torvalds/linux/v6.10/fs/ext4/super.c)提供该标识。以实际调用结果为准，仅支持 `openat2` 仍可能无法持久选卷。
+- 挂载来源须是适配器能解析的 `/dev/` 或 `/dev/mapper/` 下的块设备。来源和 `/dev/disk/by-uuid/` 链接所指设备的主次设备号都要与挂载记录一致。还须能从 [systemd-udev 链接目录](https://raw.githubusercontent.com/systemd/systemd/v257/src/udev/udev-node.c)读到该 UUID 唯一且匹配的设备声明。此路径依赖具体的 udev 实现。缺少映射、多个设备声明同一标识或无法读取时，不按路径猜选。
+- [重新打开](architecture.md#采集目标识别)时，先匹配绑定记录，再锁定这次运行的挂载实例。读取前后都核对文件系统 UUID 和设备映射。按[卷身份变化后的恢复条件](architecture.md#卷身份变化后的恢复条件)区分明确叠挂和暂时不可读。[双行叠挂与读中暂失已通过复验](../MEMORY.md#叠挂与暂时不可见)。[后续两项修复](../MEMORY.md#单条异卷记录与文件系统-uuid)在重开时先辨别不受支持的替换卷，并在设备映射核验前比对有效 UUID。
 
 **发行代价**　Linux 磁盘复用[父工程](../pom.xml)锁定的 JNA 5.17.0，按需加载原生接口，`agent/core` 和中心不依赖 JNA。沿用现有构建工具，无需维护独立 JNI 编译链。现有 JNA JAR 为 2,002,589 字节（约 1.91 MiB）。本次 Linux 模块的 `lib/` 从 4 个 JAR 增至 5 个，完整 ZIP、裁剪运行时和常驻内存仍须在目标平台实测。
 
