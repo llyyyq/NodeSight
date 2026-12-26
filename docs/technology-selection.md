@@ -53,24 +53,44 @@ CPU 与内存共用一条样本，采用单写线程、逐点事务。提交后�
 
 ## 平台采集
 
-**当前 CPU 口径**　[Windows 适配器](../agent/windows/src/main/java/io/github/llyyyq/nodesight/agent/windows/WindowsCpu.java)使用 JNA 5.17.0 读取整机累计时间。多处理器组时报告受限。[Linux 适配器](../agent/linux/src/main/java/io/github/llyyyq/nodesight/agent/linux/LinuxCpu.java)使用 `/proc/stat` 的整机汇总行，取前八项，将 `idle` 与 `iowait` 计为空闲，`steal` 计入忙碌，不再叠加 `guest` 和 `guest_nice`。JNA 仅为 Windows 模块的依赖。
+**当前 CPU 口径**　[Windows 适配器](../agent/windows/src/main/java/io/github/llyyyq/nodesight/agent/windows/WindowsCpu.java)使用 JNA 5.17.0 读取整机累计时间。多处理器组时报告受限。[Linux 适配器](../agent/linux/src/main/java/io/github/llyyyq/nodesight/agent/linux/LinuxCpu.java)使用 `/proc/stat` 的整机汇总行，取前八项，将 `idle` 与 `iowait` 计为空闲，`steal` 计入忙碌，不再叠加 `guest` 和 `guest_nice`。Linux 的 CPU 和内存读取仍使用 JDK。
 
 默认采样间隔为 5 秒。没有前值、计数回退或总增量为零时，采样器报告缺失。总增量为正且忙碌增量为零时，结果是有效的 0%。读取失败后清空前值，下次成功读取时重新建立基准。
 
-**内存采集**　[Windows](../agent/windows/src/main/java/io/github/llyyyq/nodesight/agent/windows/WindowsMemory.java) 复用 JNA 读取物理内存总量与可用量。[Linux](../agent/linux/src/main/java/io/github/llyyyq/nodesight/agent/linux/LinuxMemory.java) 读取 `/proc/meminfo` 中的 `MemTotal` 和 `MemAvailable`，按 1024 换算为字节。两端共用[缺失与授权约定](../contracts/README.md#cpu-与内存联合上报)。表中卷容量、网络速率和 TCP 统计仍在规划。
+**内存采集**　[Windows](../agent/windows/src/main/java/io/github/llyyyq/nodesight/agent/windows/WindowsMemory.java) 复用 JNA 读取物理内存总量与可用量。[Linux](../agent/linux/src/main/java/io/github/llyyyq/nodesight/agent/linux/LinuxMemory.java) 读取 `/proc/meminfo` 中的 `MemTotal` 和 `MemAvailable`，按 1024 换算为字节。两端共用[缺失与授权约定](../contracts/README.md#cpu-与内存联合上报)。
+
+**磁盘与 TCP 离线验证**　M1a-3a 只验证本机读取。绑定、周期上报和网卡速率见[后续三项能力](architecture.md#后续三项能力)。
+
+- Windows 按盘符根找到卷 GUID。使用 [GetDiskSpaceInformationW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskspaceinformationw)（Windows 10 17763 或 Windows Server 2019 起），将[总分配单元和调用者可用分配单元](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-disk_space_information)分别换算为字节。
+- Linux 限支持列表内的本地文件系统，挂载源须以 `/dev/` 开头，按精确挂载点选卷。暂不支持 overlay。短暂换卷的处理见 [Linux 卷容量读取](#linux-卷容量读取)。
+- 双栈 TCP 共用 1500 毫秒预算。Windows 用 `GetTcpTable` 和 `GetTcp6Table` 读取基础表，每栈最多尝试 3 次，缓冲区上限 8 MiB。只计[状态为 5](https://learn.microsoft.com/en-us/windows/win32/api/tcpmib/ns-tcpmib-mib_tcp6row) 的连接。Linux 限当前网络命名空间，每表最多 32 MiB，每行最多 4096 字节，只计状态 `01`。依据内核 [IPv4](https://github.com/torvalds/linux/blob/master/net/ipv4/tcp_ipv4.c) 和 [IPv6](https://github.com/torvalds/linux/blob/master/net/ipv6/tcp_ipv6.c) 的输出格式，流式检查前 10 列，允许时钟字段超过 8 位和可选尾部变化。必需字段损坏时整表作废。缺少 `tcp6` 表时还须确认 IPv6 模块已禁用才能只计 IPv4。预算到期后丢弃迟到结果，同步系统调用可能仍在运行。
 
 | 位置 | 采集办法 | 限制开销与误判 |
 |---|---|---|
-| Windows 主机 | [JNA](https://github.com/java-native-access/jna) 仅放在 Windows 适配器内。用 [GetSystemTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemtimes)、内存状态、卷容量及 [GetIfEntry2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getifentry2) 计数器。 | 内核时间已含空闲时间，算 CPU 忙碌率时只扣一次。网卡切换、计数回绕或缺少前值时留空。常规上报每 5 秒统计双栈已建立连接数。超过 64 个逻辑处理器时单组时间不可当作整机值，无法汇总则标受限。 |
+| Windows 主机 | 通过 [JNA](https://github.com/java-native-access/jna) 调用 [GetSystemTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemtimes)、内存状态、卷容量及 [GetIfEntry2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getifentry2) 计数器。 | 内核时间已含空闲时间，算 CPU 忙碌率时只扣一次。网卡切换、计数回绕或缺少前值时留空。计划在用户启用 TCP 后每 5 秒统计双栈已建立连接数。超过 64 个逻辑处理器时单组时间不可当作整机值，无法汇总则标受限。 |
 | Windows 排障 | 用进程快照和[创建时间](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)确认实例。按 IPv4、IPv6 分别读取 [GetExtendedTcpTable](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable) 的 `TCP_TABLE_OWNER_PID_ALL` 表。 | 诊断窗口内每秒取快照，复用缓冲区，按已确认分支过滤。只在本机保留两轮。短连接可能漏采，PID 复用需分段，权限不足或采样中断显示未知。 |
-| Linux 主机 | 从 [procfs](https://docs.kernel.org/filesystems/proc.html) 读 CPU、内存和网卡计数，用 JDK 文件系统接口查卷容量。首版流式读取本机 [tcp 与 tcp6](https://docs.kernel.org/networking/proc_net_tcp.html)，只计 `ESTABLISHED`。 | 不为每个采样点启动外部命令。只承诺当前主机网络命名空间的视角。内核已建议迁到 [SOCK_DIAG](https://man7.org/linux/man-pages/man7/sock_diag.7.html)，表扫描超过预算或接口不可用时优先替换。 |
+| Linux 主机 | 从 [procfs](https://docs.kernel.org/filesystems/proc.html) 读 CPU、内存和网卡计数，卷容量须从同一已核验的挂载读取。首版流式读取本机 [tcp 与 tcp6](https://docs.kernel.org/networking/proc_net_tcp.html)，只计 `ESTABLISHED`。 | 不为每个采样点启动外部命令。只承诺当前主机网络命名空间的视角。内核已建议迁到 [SOCK_DIAG](https://man7.org/linux/man-pages/man7/sock_diag.7.html)，表扫描超过预算或接口不可用时优先替换。 |
 | Linux 联合检查 | 只在已授权窗口内核对预设服务的监听及关联进程可见性。 | 端口已监听与业务成功分别表示。关联进程不可读时保留已确认的监听事实，不接受远程命令或任意探测目标。 |
 
 **本机管理页。** Windows 使用系统托盘、默认浏览器和 [JDK HttpServer](https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpServer.html)。仅绑定 `127.0.0.1` 动态端口。托盘发起授权时显示短时一次性配对码，页面经 POST 兑换内存令牌，限次使用，凭据不进 URL。校验 Host，写请求再校验 Origin，禁止跨源读取。敏感接口逐次核验令牌并禁缓存。复制地址无法继承权限，关闭页面不停止采样，重开需重新授权，退出时全部失效。按 [C03、C04](requirements.md#92-m1b--告警和本机排障) 复验。
 
 **发行边界。** 首批验证 Windows x64 和 Linux x86-64 glibc，其他平台待实机验证。按平台用 `jdeps` 盘点模块、[jlink](https://docs.oracle.com/en/java/javase/21/docs/specs/man/jlink.html) 裁剪运行时，在目标系统组装[应用镜像](https://docs.oracle.com/en/java/javase/21/docs/specs/man/jpackage.html)。[Maven Enforcer](https://maven.apache.org/enforcer/enforcer-rules/bannedDependencies.html) 查跨平台传递依赖，另查成品文件清单。Linux Agent 不带桌面、Windows 诊断和本机页资源。测试机无系统 JRE、无公网资源时复测启动和本机功能。
 
-**为什么保留 Java Agent。** Go 单文件发行值得比较，但首版同时引入 Go 会增加构建、调试和跨语言维护。Windows 先用 JNA 封装少量接口，Java 21 的 [FFM API 仍为预览](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/foreign/package-summary.html)。若原生调用成为瓶颈，先以相同输入对照新 JDK 的 FFM 或 C++ 适配器。若运行时本身持续超预算，再比较单端原生进程方案。
+**为什么保留 Java Agent。** Go 单文件发行值得比较，但首版同时引入 Go 会增加构建、调试和跨语言维护。平台适配器复用 JNA 封装少量接口，Java 21 的 [FFM API 仍为预览](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/foreign/package-summary.html)。若原生调用成为瓶颈，先以相同输入对照新 JDK 的 FFM 或 C++ 适配器。若运行时本身持续超预算，再比较单端原生进程方案。
+
+### Linux 卷容量读取
+
+**决策范围**　[Linux 卷适配器](../agent/linux/src/main/java/io/github/llyyyq/nodesight/agent/linux/LinuxVolume.java)限定 x86-64、小端、LP64、glibc 2.x 和 UTF-8 文件名编码。OpenJDK 21 的 [UnixFileStore](https://raw.githubusercontent.com/openjdk/jdk21u/master/src/java.base/unix/classes/sun/nio/fs/UnixFileStore.java) 取总量和可用量时各自[按路径查询](https://raw.githubusercontent.com/openjdk/jdk21u/master/src/java.base/unix/classes/sun/nio/fs/UnixFileStoreAttributes.java)。两次查询间若换卷又恢复，即使前后卷名一致，也可能[拼出错误容量](../MEMORY.md#linux-卷容量复现)。
+
+**系统要求**　[openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) 在上游 Linux 5.6 引入。使用 `RESOLVE_NO_SYMLINKS` 拒绝路径中任一段符号链接。须能读取本进程的 `mountinfo`、`fdinfo` 和描述符属性。以上条件只影响磁盘能力。系统调用不可用或返回拒绝访问时，报告缺失。[seccomp 策略](https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html)若直接终止线程或进程，应用无法保证降级。
+
+1. 每轮只读打开目录，核对描述符的[挂载 ID](https://man7.org/linux/man-pages/man5/proc_pid_fdinfo.5.html)、设备号、挂载根 inode 和预选挂载记录。上游 Linux 自 3.15 提供 `fdinfo` 的 `mnt_id` 字段。以实际能否取得并核实这些信息为准，缺字段、目标变化或身份无法确认时报告缺失。
+2. 在同一描述符上调用一次 [fstatvfs](https://man7.org/linux/man-pages/man3/statvfs.3.html)。按 [glibc 字段布局](https://github.com/bminor/glibc/blob/master/sysdeps/unix/sysv/linux/bits/statvfs.h)，总量为 `f_frsize × f_blocks`，可用量为 `f_frsize × f_bavail`。校验范围及乘法溢出。核对目标仍有效后才接受读数。调用失败时不回退到两次路径查询。
+3. 每个成功打开的描述符只关闭一次，包括失败路径，不跨采样周期持有。[挂载 ID 在卸载后可复用](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)，仅用于运行期核对。跨重启识别另见[本机目标授权](architecture.md#后续三项能力)。
+
+**发行代价**　Linux 磁盘复用[父工程](../pom.xml)锁定的 JNA 5.17.0，按需加载原生接口，`agent/core` 和中心不依赖 JNA。沿用现有构建工具，无需维护独立 JNI 编译链。现有 JNA JAR 为 2,002,589 字节（约 1.91 MiB）。本次 Linux 模块的 `lib/` 从 4 个 JAR 增至 5 个，完整 ZIP、裁剪运行时和常驻内存仍须在目标平台实测。
+
+**裁剪验收**　保留[通信核心](../agent/core/src/main/java/io/github/llyyyq/nodesight/agent/core/Channel.java)使用的 [HTTP 与 WebSocket 模块](https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/module-summary.html)。[JNA 5.17.0 的 Native 类](https://github.com/java-native-access/jna/blob/5.17.0/src/com/sun/jna/Native.java)还包含 AWT 引用。单看 JAR 清单无法判断对桌面模块的运行时依赖。Linux 目标镜像须在不带 `java.desktop` 的条件下验证启动、TLS 接入和真实磁盘读取。另测原生库不可加载时，已启用的其他指标和心跳是否照常运行。
 
 ## 体积与容量实测
 

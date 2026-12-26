@@ -1,6 +1,6 @@
 # NodeSight Center
 
-中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定、WSS 心跳和整机 CPU 指标。M1a-2 开发版还支持[可选内存采集](../agent/README.md#可选的内存采集)。所有者通过启动进程的本机终端管理设备、查询当前值和历史。
+中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定、WSS 心跳和整机 CPU 指标。开发版还支持[可选内存采集](../agent/README.md#可选的内存采集)。所有者通过启动进程的本机终端管理设备、查询当前值和历史。M1a-3a 增加[中心健康查询](#查看中心健康)。
 
 ## 构建与运行
 
@@ -61,10 +61,34 @@ $keys = Join-Path $homeDir 'center.p12'
 | `cancel <绑定编号>` | 取消未使用的绑定码。这里使用 `id`，不要粘贴 `code`。 |
 | `list` | 按 `deviceId` 区分同名设备，查看平台、能力、首次接入时间、权限、最后心跳及 [CPU 状态](#查看-cpu-指标)。 |
 | `history <deviceId> [minutes]` | 按中心接收时间顺序列出指定设备的样本。默认最近 15 分钟，允许 1–1440 分钟。 |
+| `health` | 查看中心连接数、处理积压、延迟和 JVM 状态。无需设备编号。 |
 | `rename <deviceId> <新别名>` | 修改绑定后的显示名称。 |
 | `pause <deviceId>`、`resume <deviceId>` | 暂停或恢复。暂停期间仍可收到心跳，查看时先看权限 `state`。 |
 | `revoke <deviceId>` | 关闭连接，清除心跳恢复记录，永久作废旧凭证。重新接入须签发新码。 |
 | `quit` | 正常停机。输入流结束也会停机。 |
+
+### 查看中心健康
+
+在运行中心的终端输入 `health`。命令返回一行以空格分隔的 `key=value`。状态正在变化时，各组数据的读取时刻可能略有差异。遇到多台设备同时显示过期，可以按以下顺序排查。
+
+1. **先看连接和心跳。** `activeConnections` 包含已暂停和刚连接的设备。`onlineDevices` 只统计允许采集且心跳在线的设备。中心重启时查看 `recoveringDevices`，再用 `list` 核对哪些设备还在等待确认。
+2. **再看最近提交。** `lastMetricCommittedAt` 是中心本次启动以来最近一次写入新样本的 UTC 时间。刚重启时即便 `history` 能查到旧点，这里也会显示 `UNKNOWN`。重复上报不会更新时间。
+3. **检查积压和延迟。** `dataMayBeDelayed=true` 时查看 `delayReasons`，再对照 `pendingMetrics`、`pendingControl` 及丢弃和错误计数。`false` 只表示已读到的项目没有命中阈值。例如 `pendingMetrics=UNKNOWN` 时，即使显示 `dataMayBeDelayed=false delayReasons=-`，也不能排除指标队列积压。延迟提示不改变设备的心跳状态。
+4. **核对统计范围。** `latency1mCount=0` 时，最近一分钟没有可统计的处理耗时。`latency1mTruncated=true` 时只统计最近 1,024 条。延迟不含回执传输、终端查询或页面绘制。堆和垃圾回收数据来自中心 JVM。诊断任务模块接入前，`activeTasks=UNKNOWN`。
+
+完整字段、延迟起止和各原因的触发条件见[中心健康快照](../docs/architecture.md#中心健康快照)。
+
+#### 单设备重启示例
+
+一台已绑定的 CPU 设备在中心停机前有心跳和历史样本。中心用原库重启后，采集端在 30 秒确认期内用原绑定重新启动。下表是这次终端实测的三个时刻。
+
+| 观察时刻 | `activeConnections` | `onlineDevices` | `recoveringDevices` | `lastMetricCommittedAt` |
+|---|---:|---:|---:|---|
+| 采集端尚未连接，旧历史可查 | 0 | 0 | 1 | `UNKNOWN` |
+| 首次心跳已确认，尚无新样本 | 1 | 1 | 0 | `UNKNOWN` |
+| 新样本已提交，CPU 显示 `FRESH` | 1 | 1 | 0 | 本次提交的 UTC 时间 |
+
+多台设备共用中心时，任一设备的新样本都能更新这个时间。要确认某台设备恢复上报，请用 `list` 核对它的 `lastMetricAt` 和 `metricStatus`。
 
 ### 升级到指标 v2
 
