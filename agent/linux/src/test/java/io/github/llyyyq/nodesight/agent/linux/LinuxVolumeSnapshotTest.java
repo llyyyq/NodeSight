@@ -19,6 +19,36 @@ class LinuxVolumeSnapshotTest {
     private static final DiskSampler.Value COMPLETE_A = new DiskSampler.Value(100, 80);
 
     @Test
+    void d02TransientChecksPreserveOnlyLockedInstance() throws IOException {
+        var store = new PathStore(Change.NONE);
+        var disk = store.disk();
+        var saved = disk.bindTarget(store);
+        var sampler = disk.openTarget(saved, store);
+        var valid = new DiskSampler.Value(100, 80);
+        assertEquals(valid, sampler.sample());
+        for (int check = 1; check <= 5; check++) {
+            for (IOException fault : new IOException[]{null, new AccessDeniedException("private"), new IOException()}) {
+                store.untilFault = check;
+                store.fault = fault;
+                assertInstanceOf(DiskSampler.Missing.class, sampler.sample());
+                assertEquals(valid, sampler.sample(), "recheck after stage " + check);
+            }
+        }
+        store.noDescriptor = true;
+        assertInstanceOf(DiskSampler.Missing.class, sampler.sample());
+        store.noDescriptor = false;
+        assertEquals(valid, sampler.sample());
+        store.untilFault = 1;
+        store.fault = null;
+        assertInstanceOf(DiskSampler.Missing.class, sampler.sample());
+        store.path = B;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, sampler.sample());
+        store.path = A;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, sampler.sample());
+        assertEquals(store.opens, store.closes);
+    }
+
+    @Test
     void d02StableVolumeRequiresCompleteSnapshot() {
         var store = new PathStore(Change.NONE);
         var sampler = store.sampler();
@@ -282,7 +312,7 @@ class LinuxVolumeSnapshotTest {
         private int opens, stats, closes;
         private int visibleAvailable;
         private int openError;
-        private boolean hideDescriptor, statError, closeError, overflow, lostAfterRead;
+        private boolean noDescriptor, hideDescriptor, statError, closeError, overflow, lostAfterRead;
         private String version = "2.36";
 
         PathStore(Change change) {
@@ -325,7 +355,16 @@ class LinuxVolumeSnapshotTest {
 
         private String table;
 
+        private int untilFault;
+        private IOException fault;
+
         public Identity current() throws IOException {
+            if (untilFault > 0 && --untilFault == 0) {
+                if (fault != null) {
+                    throw fault;
+                }
+                return null;
+            }
             if (table == null) {
                 return path;
             }
@@ -358,6 +397,9 @@ class LinuxVolumeSnapshotTest {
 
         public Node descriptor(int fd) throws IOException {
             assertEquals(17, fd);
+            if (noDescriptor) {
+                return null;
+            }
             if (hideDescriptor) {
                 throw new AccessDeniedException("private");
             }

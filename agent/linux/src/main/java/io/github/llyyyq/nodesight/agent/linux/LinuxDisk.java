@@ -147,7 +147,10 @@ public final class LinuxDisk implements DiskSampler.Source {
 
     private Snapshot snapshot(String identity, Mapping mapping, Target expected) throws IOException {
         var selected = access.current();
-        if (selected == null || !selected.key().equals(identity)) {
+        if (selected == null) {
+            throw new DiskSampler.IdentityUnavailableException();
+        }
+        if (!selected.key().equals(identity)) {
             throw new DiskSampler.TargetChangedException();
         }
         try (var volume = LinuxVolume.open(loader.get(), path)) {
@@ -214,7 +217,18 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     private void verify(Identity selected, int fd) throws IOException {
-        if (!selected.matches(access.descriptor(fd)) || !selected.equals(access.current())) {
+        var node = access.descriptor(fd);
+        if (node == null) {
+            throw new DiskSampler.IdentityUnavailableException();
+        }
+        if (!selected.matches(node)) {
+            throw new DiskSampler.TargetChangedException();
+        }
+        var current = access.current();
+        if (current == null) {
+            throw new DiskSampler.IdentityUnavailableException();
+        }
+        if (!selected.equals(current)) {
             throw new DiskSampler.TargetChangedException();
         }
     }
