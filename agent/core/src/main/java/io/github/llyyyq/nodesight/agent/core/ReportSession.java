@@ -111,7 +111,8 @@ final class ReportSession implements AutoCloseable {
         }
         if (round != null) {
             var result = round.result;
-            if (result != null && !round.expired(result.finished()) && !round.expired(now)) {
+            // 已发布的结果按读取完成时间判定，控制帧处理耗时不占采样预算。
+            if (result != null && !round.expired(result.finished())) {
                 round = null;
                 if (result.cpu() == CpuSampler.Missing.BASELINE) {
                     nextSample = result.finished() + PERIOD;

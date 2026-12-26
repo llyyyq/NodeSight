@@ -195,4 +195,51 @@ class SamplingIsolationTest {
         assertEquals(0, point.at("/metrics/cpuPercent").asDouble(-1));
         assertEquals(1, memoryReads.get());
     }
+
+    @Test
+    void d02PublishedOnTimeSurvivesLatePickupWithoutRebasing() throws Exception {
+        for (long pickup : new long[]{6_500_000_000L, 6_501_000_000L}) {
+            clock.set(0);
+            reads = 0;
+            var lane = new SamplingLane(new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, reads)),
+                    new MemorySampler(() -> new MemorySampler.Value(100, 25)), work::add);
+            var c = open(lane);
+            work.remove().run();
+            assertNull(at(c, 5 * SECOND));
+            clock.set(6_499_000_000L);
+            work.remove().run();
+            var first = parse(at(c, pickup));
+            assertEquals(50, first.at("/metrics/cpuPercent").asDouble(-1));
+            assertEquals(25, first.at("/metrics/memoryAvailableBytes").asLong());
+            assertEquals("heartbeat", parse(at(c, 10 * SECOND)).path("type").asText());
+            c.receive(ACTIVE, clock::get);
+            assertNull(c.next(clock::get));
+            work.remove().run();
+            var second = parse(c.next(clock::get));
+            assertEquals(2, second.path("sequence").asLong());
+            assertEquals(50, second.at("/metrics/cpuPercent").asDouble(-1));
+            assertEquals(3, reads);
+        }
+    }
+
+    @Test
+    void d02DeadlineWithNoPublicationRejectsSubsequentCompletion() throws Exception {
+        var lane = new SamplingLane(new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, 0)),
+                new MemorySampler(() -> {
+                    try {
+                        var point = parse(at(replacement, 6_500_000_000L));
+                        assertEquals("UNAVAILABLE", point.at("/missingReasons/memory").asText());
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                    return new MemorySampler.Value(100, 25);
+                }), work::add);
+        replacement = open(lane);
+        work.remove().run();
+        assertNull(at(replacement, 5 * SECOND));
+        work.remove().run();
+        assertNull(at(replacement, 6_501_000_000L));
+        assertEquals(1, work.size());
+    }
+
 }
