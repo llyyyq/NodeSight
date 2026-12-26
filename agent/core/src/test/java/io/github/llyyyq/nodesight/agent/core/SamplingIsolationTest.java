@@ -1,0 +1,198 @@
+package io.github.llyyyq.nodesight.agent.core;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import static io.github.llyyyq.nodesight.agent.core.Protocol.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class SamplingIsolationTest {
+    private static final long SECOND = 1_000_000_000L;
+    private static final String ACTIVE = "{\"type\":\"heartbeatAck\",\"state\":\"ACTIVE\",\"epoch\":1}";
+    private final String device = UUID.randomUUID().toString();
+    private final Binding binding = new Binding("https://127.0.0.1:443", "test", device, "dummy");
+
+    private String welcome() {
+        return JSON.createObjectNode().put("type", "connected").put("deviceId", device)
+                .put("sessionId", UUID.randomUUID().toString()).toString();
+    }
+
+    @Test
+    void d02BlockedBaselineCannotDelayHeartbeatOrReconnect() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var cpu = new CpuSampler(() -> {
+            entered.countDown();
+            try {
+                assertTrue(release.await(2, TimeUnit.SECONDS), "Connection blocked on CPU baseline");
+            } catch (InterruptedException failure) {
+                throw new AssertionError(failure);
+            }
+            return new CpuSampler.Counters(1, 1, 1);
+        });
+        var memory = new MemorySampler(() -> fail());
+        var worker = Channel.samplingWorker();
+        var lane = new SamplingLane(cpu, memory, worker);
+        try {
+            var c = new ReportSession(binding, welcome(), lane, 0);
+            c.next(() -> 0);
+            c.receive(ACTIVE, () -> 0);
+            assertTrue(entered.await(1, TimeUnit.SECONDS));
+            assertEquals("heartbeat", parse(c.next(() -> 10 * SECOND)).path("type").asText());
+            assertEquals("UNAVAILABLE", parse(c.next(() -> 10 * SECOND)).at("/missingReasons/cpuPercent").asText());
+            c.close();
+            var replacement = new ReportSession(binding, welcome(), lane, 10 * SECOND);
+            assertEquals("heartbeat", parse(replacement.next(() -> 10 * SECOND)).path("type").asText());
+            replacement.receive(ACTIVE, () -> 10 * SECOND);
+            var unavailable = parse(replacement.next(() -> 15 * SECOND));
+            assertEquals(1, unavailable.path("sequence").asLong());
+            assertEquals(1, unavailable.path("missingReasons").size());
+            assertEquals(1, worker.getTaskCount());
+            assertTrue(worker.getQueue().isEmpty());
+            replacement.close();
+        } finally {
+            release.countDown();
+            worker.shutdown();
+            assertTrue(worker.awaitTermination(2, TimeUnit.SECONDS));
+        }
+    }
+
+    private final ArrayDeque<Runnable> work = new ArrayDeque<>();
+    private final AtomicLong clock = new AtomicLong();
+    private Runnable reconnect;
+    private ReportSession replacement;
+    private String session = UUID.randomUUID().toString();
+    private int reads;
+
+    private ReportSession open(SamplingLane lane) throws Exception {
+        var local = new Binding(binding.center(), "test", device, "dummy", List.of("cpu", "memory"));
+        var connected = JSON.createObjectNode().put("type", "connected").put("deviceId", device)
+                .put("sessionId", session);
+        connected.putArray("metricCapabilities").add("cpu").add("memory");
+        var c = new ReportSession(local, connected.toString(), lane, clock.get());
+        c.next(clock::get);
+        c.receive(ACTIVE, clock::get);
+        return c;
+    }
+
+    private String at(ReportSession c, long now) throws Exception {
+        clock.set(now);
+        return c.next(clock::get);
+    }
+
+    private String state(String value, long epoch) {
+        return JSON.createObjectNode().put("type", "deviceState").put("sessionId", session)
+                .put("state", value).put("epoch", epoch).toString();
+    }
+
+    @Test
+    void d02BudgetAndFreshBaselineAfterLateMemory() throws Exception {
+        for (long elapsed : new long[]{1_499_999_999L, 1_500_000_000L, 1_500_000_001L}) {
+            clock.set(0);
+            reads = 0;
+            var cpu = new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, reads < 3 ? 0 : 100));
+            var lane = new SamplingLane(cpu, new MemorySampler(() -> {
+                if (reads == 2) {
+                    clock.addAndGet(elapsed);
+                }
+                return new MemorySampler.Value(100, 25);
+            }), work::add);
+            var c = open(lane);
+            work.remove().run();
+            assertNull(at(c, 5 * SECOND));
+            work.remove().run();
+            var point = parse(c.next(clock::get));
+            if (elapsed < 1_500_000_000L) {
+                assertEquals(0, point.at("/metrics/cpuPercent").asDouble(-1));
+                assertEquals(25, point.at("/metrics/memoryAvailableBytes").asLong());
+                continue;
+            }
+            assertEquals("UNAVAILABLE", point.at("/missingReasons/cpuPercent").asText());
+            assertEquals("UNAVAILABLE", point.at("/missingReasons/memory").asText());
+            assertNull(c.next(clock::get));
+            clock.set(7 * SECOND);
+            work.remove().run();
+            assertEquals("heartbeat", parse(at(c, 10 * SECOND)).path("type").asText());
+            c.receive(ACTIVE, clock::get);
+            assertNull(at(c, 12 * SECOND - 1));
+            assertTrue(work.isEmpty());
+            assertNull(at(c, 12 * SECOND));
+            work.remove().run();
+            var recovered = parse(c.next(clock::get));
+            assertEquals(2, recovered.path("sequence").asLong());
+            assertEquals(0, recovered.at("/metrics/cpuPercent").asDouble(-1));
+            assertEquals(4, reads);
+        }
+    }
+
+    @Test
+    void d04QueuedPauseDiscardsCompletedPointBeforeSequenceAllocation() throws Exception {
+        var lane = new SamplingLane(new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, 0)),
+                new MemorySampler(() -> new MemorySampler.Value(10, 0)), work::add);
+        var c = open(lane);
+        work.remove().run();
+        assertNull(at(c, 5 * SECOND));
+        work.remove().run();
+        c.receive(state("PAUSED", 2), clock::get);
+        assertNull(c.next(clock::get));
+        c.receive(state("ACTIVE", 3), clock::get);
+        clock.set(6 * SECOND);
+        work.remove().run();
+        assertEquals("heartbeat", parse(at(c, 10 * SECOND)).path("type").asText());
+        c.receive(ACTIVE, clock::get);
+        assertNull(at(c, 11 * SECOND - 1));
+        assertTrue(work.isEmpty());
+        assertNull(at(c, 11 * SECOND));
+        work.remove().run();
+        var point = parse(c.next(clock::get));
+        assertEquals(3, point.path("epoch").asLong());
+        assertEquals(1, point.path("sequence").asLong());
+    }
+
+    @Test
+    void d03LateReadCannotSeedReplacementOrSpendItsSequence() throws Exception {
+        var memoryReads = new AtomicLong();
+        var lane = new SamplingLane(new CpuSampler(() -> {
+            if (++reads == 2) {
+                // 在旧连接的系统调用内部模拟换代，直到新连接完成首心跳才返回。
+                reconnect.run();
+            }
+            return new CpuSampler.Counters(1, reads, reads < 3 ? 0 : 100);
+        }), new MemorySampler(() -> {
+            memoryReads.incrementAndGet();
+            return new MemorySampler.Value(10, 0);
+        }), work::add);
+        var old = open(lane);
+        work.remove().run();
+        assertNull(at(old, 5 * SECOND));
+        reconnect = () -> {
+            old.close();
+            session = UUID.randomUUID().toString();
+            try {
+                replacement = open(lane);
+            } catch (Exception error) {
+                throw new AssertionError(error);
+            }
+            assertTrue(work.isEmpty());
+        };
+        work.remove().run();
+        assertEquals(0, memoryReads.get());
+        assertNull(at(replacement, 6 * SECOND));
+        work.remove().run();
+        assertNull(at(replacement, 11 * SECOND - 1));
+        assertTrue(work.isEmpty());
+        assertNull(at(replacement, 11 * SECOND));
+        work.remove().run();
+        var point = parse(replacement.next(clock::get));
+        assertEquals(session, point.path("sessionId").asText());
+        assertEquals(1, point.path("sequence").asLong());
+        assertEquals(0, point.at("/metrics/cpuPercent").asDouble(-1));
+        assertEquals(1, memoryReads.get());
+    }
+}

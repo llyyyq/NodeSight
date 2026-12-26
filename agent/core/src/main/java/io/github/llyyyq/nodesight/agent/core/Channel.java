@@ -10,10 +10,26 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySampler memory) {
     void run() throws InterruptedException, IOException {
+        var worker = samplingWorker();
+        try {
+            connect(new SamplingLane(sampler, memory, worker));
+        } finally {
+            // 系统调用可能忽略中断，不能用 ExecutorService.close 等待它返回。
+            worker.shutdownNow();
+        }
+    }
+
+    static ThreadPoolExecutor samplingWorker() {
+        return new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1),
+                Thread.ofPlatform().daemon().name("nodesight-sampling").factory());
+    }
+
+    private void connect(SamplingLane lane) throws InterruptedException, IOException {
         int backoff = 1000;
         while (true) {
             var inbox = new Inbox();
@@ -27,20 +43,21 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySam
                 if (welcome == null) {
                     throw new IOException();
                 }
-                var session = new ReportSession(binding, welcome, sampler, memory, System.nanoTime());
-                long connected = System.nanoTime();
-                while (true) {
-                    inbox.drain(session);
-                    String message = session.next(System.nanoTime());
-                    if (message != null) {
-                        socket.sendText(message, true).get(3, TimeUnit.SECONDS);
-                    }
-                    String event = inbox.read(session.delay(System.nanoTime()));
-                    if (event != null) {
-                        session.receive(event, System::nanoTime);
-                    }
-                    if (System.nanoTime() - connected >= TimeUnit.SECONDS.toNanos(30)) {
-                        backoff = 1000;
+                try (var session = new ReportSession(binding, welcome, lane, System.nanoTime())) {
+                    long connected = System.nanoTime();
+                    while (true) {
+                        inbox.drain(session);
+                        String message = session.next(System::nanoTime);
+                        if (message != null) {
+                            socket.sendText(message, true).get(3, TimeUnit.SECONDS);
+                        }
+                        String event = inbox.read(session.delay(System.nanoTime()));
+                        if (event != null) {
+                            session.receive(event, System::nanoTime);
+                        }
+                        if (System.nanoTime() - connected >= TimeUnit.SECONDS.toNanos(30)) {
+                            backoff = 1000;
+                        }
                     }
                 }
             } catch (Protocol.Incompatible incompatible) {
@@ -57,7 +74,6 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySam
                 if (socket != null) {
                     socket.abort();
                 }
-                sampler.reset();
             }
             if (inbox.denied()) {
                 System.err.println("认证或策略拒绝，请核查设备授权。");
