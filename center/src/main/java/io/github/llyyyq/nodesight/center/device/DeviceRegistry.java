@@ -1,5 +1,7 @@
 package io.github.llyyyq.nodesight.center.device;
 
+import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -13,6 +15,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
@@ -31,8 +34,10 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     private static final class Connection {
         private State state;
         private final Runnable close;
+        private final DeviceSessions.Session session;
 
-        private Connection(State state, Runnable close) {
+        private Connection(DeviceSessions.Session session, State state, Runnable close) {
+            this.session = session;
             this.state = state;
             this.close = close;
         }
@@ -40,6 +45,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
 
     private static final Pattern CAPABILITY = Pattern.compile("[a-z][a-z0-9._-]{0,31}");
     private static final SecureRandom RANDOM = new SecureRandom();
+    private final CpuInbox cpu;
     private final DeviceStore store;
     private final Clock clock;
     private final LongSupplier nanoTime;
@@ -67,6 +73,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         try {
             sessions = new DeviceSessions(nanoTime, clock, store::saveHeartbeat);
             store.restore(sessions);
+            cpu = new CpuInbox(database, clock, nanoTime);
         } catch (RuntimeException failure) {
             store.close();
             throw failure;
@@ -130,16 +137,53 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         return changeState(deviceId, State.ACTIVE);
     }
 
+    public record CpuView(Double percent, Instant receivedAt, String status, long dropped) {}
+
+    public synchronized CpuView cpu(String id) {
+        return cpu.view(id, sessions.snapshot(id).status() == HeartbeatStatus.ONLINE);
+    }
+
+    public List<CpuSample> history(String id, int minutes) {
+        if (minutes < 1 || minutes > 1440) {
+            throw new IllegalArgumentException("Invalid history window");
+        }
+        return cpu.history(id, minutes);
+    }
+
+    @Override
+    public CompletableFuture<MetricResult> metric(DeviceSessions.Session session, CpuSample sample, long nanos) {
+        return cpu.offer(session, sample, nanos);
+    }
+
+    @Override
+    public void stopMetrics(DeviceSessions.Session session) {
+        cpu.change(session.deviceId(), session, false);
+    }
+
     private boolean changeState(String id, State state) {
         var connection = connections.get(id);
         synchronized (connection == null ? this : connection) {
-            if (!store.changeState(id, state)) {
+            if (connection != null && connection.state == state) {
                 return false;
             }
-            if (connection != null) {
-                connection.state = state;
+            cpu.authorizing(true);
+            try {
+                if (state == State.PAUSED) {
+                    cpu.change(id, null, false);
+                }
+                if (!store.changeState(id, state)) {
+                    return false;
+                }
+                if (connection != null) {
+                    connection.state = state;
+                }
+                return true;
+            } finally {
+                if (connection != null && connection.state == State.ACTIVE) {
+                    cpu.change(id, null, true);
+                }
+                cpu.authorizing(false);
             }
-            return true;
         }
     }
 
@@ -148,8 +192,22 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         synchronized (this) {
             previous = connections.get(deviceId);
             synchronized (previous == null ? this : previous) {
-                if (!store.changeState(deviceId, State.REVOKED)) {
-                    return false;
+                boolean revoked = false;
+                cpu.authorizing(true);
+                try {
+                    cpu.change(deviceId, null, false);
+                    revoked = store.changeState(deviceId, State.REVOKED);
+                    if (!revoked) {
+                        return false;
+                    }
+                } finally {
+                    if (!revoked && previous != null && previous.state == State.ACTIVE) {
+                        cpu.change(deviceId, null, true);
+                    }
+                    cpu.authorizing(false);
+                }
+                if (previous != null) {
+                    stopMetrics(previous.session);
                 }
                 sessions.forget(deviceId);
                 connections.remove(deviceId);
@@ -181,8 +239,13 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
             if (state.isEmpty()) {
                 return Optional.empty();
             }
+            previous = connections.get(deviceId);
+            if (previous != null) {
+                stopMetrics(previous.session);
+            }
             session = sessions.connect(deviceId);
-            previous = connections.put(deviceId, new Connection(state.get(), closeConnection));
+            connections.put(deviceId, new Connection(session, state.get(), closeConnection));
+            cpu.attach(session, state.get() == State.ACTIVE);
         }
         closeConnection(previous);
         // 关闭旧连接期间可能再次发生换代、断开或撤销。
@@ -217,6 +280,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
 
     @Override
     public synchronized void disconnect(DeviceSessions.Session session) {
+        stopMetrics(session);
         if (sessions.disconnect(session)) {
             connections.remove(session.deviceId());
         }
@@ -236,7 +300,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
 
     @Override
     public void close() {
-        List<Connection> active = List.of();
+        List<Connection> active = null;
         try {
             synchronized (this) {
                 if (closed) {
@@ -246,6 +310,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                 active = List.copyOf(connections.values());
                 connections.forEach((id, connection) -> {
                     synchronized (connection) {
+                        stopMetrics(connection.session);
                         connections.remove(id);
                     }
                 });
@@ -256,7 +321,10 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                 }
             }
         } finally {
-            active.forEach(DeviceRegistry::closeConnection);
+            if (active != null) {
+                active.forEach(DeviceRegistry::closeConnection);
+                cpu.close();
+            }
         }
     }
 

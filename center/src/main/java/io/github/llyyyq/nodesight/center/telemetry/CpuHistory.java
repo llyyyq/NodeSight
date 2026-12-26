@@ -16,6 +16,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.function.Predicate;
+import java.util.function.BooleanSupplier;
+import java.util.concurrent.locks.Lock;
 
 public final class CpuHistory implements AutoCloseable {
     public enum Result { STORED, DUPLICATE, CONFLICT, REPLAY, EXPIRED, DENIED }
@@ -88,14 +90,41 @@ public final class CpuHistory implements AutoCloseable {
 
     /** 单点立即提交。只有 COMMIT 成功后调用方才能得到结果。 */
     public synchronized Result append(CpuSample point) throws SQLException {
+        return append(point, null, () -> true, () -> {});
+    }
+
+    /** published 只发布内存快照，不可阻塞或执行网络回调。 */
+    public synchronized Result append(CpuSample point, Lock commitLock, BooleanSupplier current,
+                                      Runnable published) throws SQLException {
         Objects.requireNonNull(point);
         try (var tx = writer.createStatement()) {
             tx.execute("BEGIN IMMEDIATE");
             try {
-                Result result = allowed.test(point) ? insert(point) : Result.DENIED;
-                // 不为已过期的新键留下空映射。
-                tx.execute(result == Result.EXPIRED ? "ROLLBACK" : "COMMIT");
-                return result;
+                if (!current.getAsBoolean() || !allowed.test(point)) {
+                    tx.execute("ROLLBACK");
+                    return Result.DENIED;
+                }
+                Result result = insert(point);
+                // 持有 SQLite 写锁时绝不等待权限变更。终检与提交不可拆开。
+                if (commitLock != null && !commitLock.tryLock()) {
+                    tx.execute("ROLLBACK");
+                    return Result.DENIED;
+                }
+                try {
+                    if (!current.getAsBoolean()) {
+                        tx.execute("ROLLBACK");
+                        return Result.DENIED;
+                    }
+                    tx.execute(result == Result.EXPIRED ? "ROLLBACK" : "COMMIT");
+                    if (result == Result.STORED) {
+                        published.run();
+                    }
+                    return result;
+                } finally {
+                    if (commitLock != null) {
+                        commitLock.unlock();
+                    }
+                }
             } catch (SQLException | RuntimeException | Error failure) {
                 try {
                     tx.execute("ROLLBACK");
@@ -198,6 +227,40 @@ public final class CpuHistory implements AutoCloseable {
     public long replays(String device, String session) throws SQLException {
         return number(reader, "SELECT replays FROM cpu_session JOIN cpu_device USING(d) WHERE device=? AND session=?",
                 device, session);
+    }
+
+    private long pruneCursor;
+
+    /** 由单写线程在事务间调用。活动或仍有在途点的会话必须保留清理水位。 */
+    public synchronized int pruneSessions(java.util.function.BiPredicate<String, String> active) throws SQLException {
+        var retired = new ArrayList<Long>();
+        int scanned = 0;
+        synchronized (reader) {
+            try (var sql = reader.prepareStatement("""
+                    SELECT s, device, session FROM cpu_session JOIN cpu_device USING(d)
+                    WHERE s>? ORDER BY s LIMIT 32
+                    """)) {
+                sql.setLong(1, pruneCursor);
+                try (var rows = sql.executeQuery()) {
+                    while (rows.next()) {
+                        scanned++;
+                        pruneCursor = rows.getLong(1);
+                        if (!active.test(rows.getString(2), rows.getString(3))) {
+                            retired.add(pruneCursor);
+                        }
+                    }
+                }
+            }
+        }
+        if (scanned < 32) {
+            pruneCursor = 0;
+        }
+        if (retired.isEmpty()) {
+            return 0;
+        }
+        var params = String.join(",", java.util.Collections.nCopies(retired.size(), "?"));
+        return update("DELETE FROM cpu_session WHERE s IN (" + params + ") AND NOT EXISTS "
+                + "(SELECT 1 FROM cpu_point p WHERE p.d=cpu_session.d AND p.s=cpu_session.s)", retired.toArray());
     }
 
     public synchronized int cleanup(int limit) throws SQLException {

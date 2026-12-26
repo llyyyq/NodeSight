@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess;
+import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
 import io.javalin.config.RoutesConfig;
 import io.javalin.http.Context;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.regex.Pattern;
 
 final class DeviceRoutes {
@@ -53,7 +55,7 @@ final class DeviceRoutes {
         routes.wsBeforeUpgrade(SESSION_PATH, this::authenticate);
         routes.ws(SESSION_PATH, ws -> {
             ws.onConnect(this::connect);
-            ws.onMessage(this::heartbeat);
+            ws.onMessage(this::message);
             ws.onBinaryMessage(ctx -> close(ctx, 1003, "Text required"));
             ws.onError(ctx -> close(ctx, 1011, "Connection failed"));
             ws.onClose(this::disconnect);
@@ -72,6 +74,46 @@ final class DeviceRoutes {
         private boolean processing;
         private volatile Session session;
         private boolean closed;
+        private final ArrayDeque<Outbound> control = new ArrayDeque<>();
+        private final ArrayDeque<Outbound> metrics = new ArrayDeque<>();
+        private boolean sending;
+        // 限制不读取回执的对端造成的输出积压，独立于每设备 8 点的入库容量。
+        private final Semaphore replies = new Semaphore(64);
+
+        private record Outbound(String text, Runnable sent) {}
+
+        void send(WsContext ctx, String text, boolean priority, Runnable sent) {
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                (priority ? control : metrics).addLast(new Outbound(text, sent));
+                if (sending) {
+                    return;
+                }
+                sending = true;
+            }
+            sendNext(ctx);
+        }
+
+        private void sendNext(WsContext ctx) {
+            Outbound next;
+            synchronized (this) {
+                next = control.isEmpty() ? metrics.pollFirst() : control.removeFirst();
+                if (closed || next == null) {
+                    sending = false;
+                    return;
+                }
+            }
+            try {
+                ctx.session.sendText(next.text(), Callback.from(() -> {
+                    next.sent().run();
+                    sendNext(ctx);
+                }, failure -> reject(ctx)));
+            } catch (RuntimeException failure) {
+                reject(ctx);
+            }
+        }
 
         synchronized boolean attach(Session handle) {
             if (closed) {
@@ -126,6 +168,8 @@ final class DeviceRoutes {
 
         synchronized Session detach() {
             closed = true;
+            control.clear();
+            metrics.clear();
             if (queued != null) {
                 (acknowledged ? work.regularBeats : work.firstBeats).remove(queued);
                 queued = null;
@@ -144,6 +188,10 @@ final class DeviceRoutes {
 
     private void disconnect(WsContext ctx) {
         Connection connection = ctx.attribute(HANDLE);
+        Session original = connection.session;
+        if (original != null) {
+            access.stopMetrics(original);
+        }
         disconnect(connection.detach());
     }
 
@@ -274,32 +322,80 @@ final class DeviceRoutes {
                 disconnect(session);
                 return;
             }
-            ctx.send(JSON.writeValueAsString(Map.of("type", "connected", "deviceId", session.deviceId(),
-                    "sessionId", session.sessionId())));
+            connection.send(ctx, JSON.writeValueAsString(Map.of("type", "connected", "deviceId", session.deviceId(),
+                    "sessionId", session.sessionId())), true, () -> {});
         } catch (IOException | RuntimeException failure) {
             reject(ctx);
         }
     }
 
-    private void heartbeat(WsMessageContext ctx) {
+    private void message(WsMessageContext ctx) {
         long receivedNanos = System.nanoTime();
         Instant receivedAt = Instant.now();
         try {
             Connection connection = ctx.attribute(HANDLE);
             Session session = connection.session;
             JsonNode body = JSON.readTree(ctx.message());
-            if (session == null || body.size() != 3 || !"heartbeat".equals(body.path("type").textValue())
+            if (session == null
                     || !session.deviceId().equals(body.path("deviceId").textValue())
                     || !session.sessionId().toString().equals(body.path("sessionId").textValue())) {
                 reject(ctx);
                 return;
             }
-            connection.offer(ctx, new PendingHeartbeat(session, receivedAt, receivedNanos));
+            if ("metric.sample".equals(body.path("type").textValue())) {
+                var point = parseMetric(session, body, receivedAt);
+                if (!connection.replies.tryAcquire()) {
+                    close(ctx, 1011, "Write stalled");
+                    return;
+                }
+                access.metric(session, point, receivedNanos).whenComplete((result, failure) -> {
+                    if (connection.session != session) {
+                        return;
+                    }
+                    if (result == DeviceAccess.MetricResult.REJECTED) {
+                        reject(ctx);
+                        return;
+                    }
+                    try {
+                        var status = failure == null ? result : DeviceAccess.MetricResult.STORAGE_ERROR;
+                        var ack = Map.of("type", "metricAck", "sessionId", session.sessionId(),
+                                "sequence", point.sequence(), "status", status);
+                        connection.send(ctx, JSON.writeValueAsString(ack), false, connection.replies::release);
+                    } catch (IOException error) {
+                        reject(ctx);
+                    }
+                });
+            } else if (body.size() == 3 && "heartbeat".equals(body.path("type").textValue())) {
+                connection.offer(ctx, new PendingHeartbeat(session, receivedAt, receivedNanos));
+            } else {
+                reject(ctx);
+            }
         } catch (RejectedExecutionException full) {
             busy(ctx);
         } catch (IOException | RuntimeException failure) {
             reject(ctx);
         }
+    }
+
+    private static CpuSample parseMetric(Session session, JsonNode body, Instant receivedAt) {
+        var version = body.path("version");
+        var sequence = body.path("sequence");
+        var metrics = body.path("metrics");
+        var reasons = body.path("missingReasons");
+        String sampled = body.path("sampledAt").textValue();
+        if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() != 1
+                || !sequence.isIntegralNumber() || !sequence.canConvertToLong() || !metrics.isObject()
+                || sampled == null || !sampled.endsWith("Z") || (!reasons.isMissingNode() && !reasons.isObject())) {
+            throw new IllegalArgumentException();
+        }
+        var value = metrics.get("cpuPercent");
+        var reason = reasons.get("cpuPercent");
+        if ((value != null && !value.isNumber()) || (reason != null && !reason.isTextual())) {
+            throw new IllegalArgumentException();
+        }
+        return new CpuSample(session.deviceId(), session.sessionId().toString(), sequence.longValue(),
+                Instant.parse(sampled), receivedAt, value == null ? null : value.doubleValue(),
+                reason == null ? null : CpuSample.Missing.valueOf(reason.textValue()));
     }
 
     private void processHeartbeat(WsContext ctx, Connection connection, PendingHeartbeat beat) {
@@ -329,13 +425,13 @@ final class DeviceRoutes {
                 return;
             }
             String ack = JSON.writeValueAsString(Map.of("type", "heartbeatAck", "state", state));
-            ctx.session.sendText(ack, Callback.from(() -> {
+            connection.send(ctx, ack, true, () -> {
                 try {
                     connection.sent(ctx);
                 } catch (RejectedExecutionException full) {
                     busy(ctx);
                 }
-            }, failure -> reject(ctx)));
+            });
         } catch (IOException | RuntimeException failure) {
             reject(ctx);
         }

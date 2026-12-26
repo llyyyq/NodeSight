@@ -1,6 +1,9 @@
 package io.github.llyyyq.nodesight.center.device;
 
+import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+
 import java.time.Instant;
+import java.util.concurrent.CompletableFuture;
 import java.util.List;
 import java.util.Optional;
 
@@ -31,6 +34,15 @@ public interface DeviceAccess {
 
     /** 异步上报保留中心入队前采集的 UTC 和同进程单调时间，不能用处理时刻替代。 */
     Optional<State> heartbeat(DeviceSessions.Session session, Instant receivedAt, long receivedNanos);
+
+    enum MetricResult { ACCEPTED, DUPLICATE, CONFLICT, PAUSED, STALE_EXPIRED, BUSY, STORAGE_ERROR, REJECTED }
+
+    default CompletableFuture<MetricResult> metric(
+            DeviceSessions.Session session, CpuSample sample, long nanos) {
+        return CompletableFuture.completedFuture(MetricResult.REJECTED);
+    }
+
+    default void stopMetrics(DeviceSessions.Session session) {}
 
     void disconnect(DeviceSessions.Session session);
 }

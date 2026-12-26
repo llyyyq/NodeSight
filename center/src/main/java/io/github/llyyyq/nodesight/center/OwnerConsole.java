@@ -1,11 +1,14 @@
 package io.github.llyyyq.nodesight.center;
 
+import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.io.Reader;
+import java.time.Duration;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
@@ -15,7 +18,7 @@ import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
 /** 仅供启动中心的本机进程使用。输入输出流由启动方持有。 */
 final class OwnerConsole {
     private static final String HELP = "issue <别名> | cancel <绑定编号> | list | rename <deviceId> <新别名>"
-            + " | pause <deviceId> | resume <deviceId> | revoke <deviceId> | help | quit";
+            + " | pause <deviceId> | resume <deviceId> | revoke <deviceId> | history <deviceId> [minutes] | help | quit";
     private static final Pattern ID = Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     private static final Pattern ALIAS = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N} ._()（）-]*");
     // 防止操作者误把独立的绑定码或设备凭据当作别名保存和展示。
@@ -68,12 +71,14 @@ final class OwnerConsole {
             var devices = registry.devices();
             out.println("devices=" + devices.size());
             for (var device : devices) {
+                var cpu = registry.cpu(device.deviceId());
                 out.printf("deviceId=%s state=%s platform=%s capabilities=%s firstSeenAt=%s"
-                                + " lastHeartbeatAt=%s heartbeatStatus=%s alias=%s%n",
+                                + " lastHeartbeatAt=%s heartbeatStatus=%s cpuPercent=%s lastMetricAt=%s metricStatus=%s droppedSamples=%d alias=%s%n",
                         device.deviceId(), device.state(), device.platform(), String.join(",", device.capabilities()),
                         device.firstSeenAt(), device.lastHeartbeatAt() == null ? "-" : device.lastHeartbeatAt(),
                         device.state() == DeviceAccess.State.ACTIVE ? device.heartbeatStatus() : "-",
-                        validAlias(device.alias()) ? device.alias() : "<hidden>");
+                        cpu.percent() == null ? "-" : cpu.percent(), cpu.receivedAt() == null ? "-" : cpu.receivedAt(),
+                        cpu.status(), cpu.dropped(), validAlias(device.alias()) ? device.alias() : "<hidden>");
             }
             return;
         }
@@ -87,6 +92,14 @@ final class OwnerConsole {
                 return;
             }
             var args = argument.split(" +", 2);
+            if (action.equals("history") && ID.matcher(args[0]).matches()
+                    && (args.length == 1 || args[1].matches("[0-9]{1,4}"))) {
+                int minutes = args.length == 1 ? 15 : Integer.parseInt(args[1]);
+                if (minutes >= 1 && minutes <= 1440) {
+                    history(registry, args[0], minutes, out);
+                    return;
+                }
+            }
             if (action.equals("rename") && args.length == 2 && ID.matcher(args[0]).matches() && validAlias(args[1])) {
                 result(out, action, registry.rename(args[0], args[1]));
                 return;
@@ -103,6 +116,24 @@ final class OwnerConsole {
             }
         }
         out.println("error invalid command");
+    }
+
+    private static void history(DeviceRegistry registry, String id, int minutes, PrintStream out) {
+        var points = registry.history(id, minutes);
+        out.println("samples=" + points.size());
+        CpuSample prior = null;
+        for (var point : points) {
+            boolean skew = Duration.between(point.sampledAt(), point.receivedAt()).abs()
+                    .compareTo(Duration.ofSeconds(10)) > 0;
+            boolean gap = point.missing() != null || prior != null && (prior.missing() != null
+                    || !prior.sessionId().equals(point.sessionId())
+                    || point.receivedAt().isAfter(prior.receivedAt().plusSeconds(10)));
+            out.printf("sessionId=%s sequence=%d sampledAt=%s receivedAt=%s cpuPercent=%s missing=%s skew=%s gap=%s%n",
+                    ID.matcher(point.sessionId()).matches() ? point.sessionId() : "-", point.sequence(), point.sampledAt(), point.receivedAt(),
+                    point.cpuPercent() == null ? "-" : point.cpuPercent(),
+                    point.missing() == null ? "-" : point.missing(), skew, gap);
+            prior = point;
+        }
     }
 
     private static boolean validAlias(String alias) {
