@@ -46,6 +46,35 @@ class DeviceRecoveryTest {
     }
 
     @Test
+    void cpuFailedAndRepeatedTransitionsKeepPermissionAndNeverPush() throws Exception {
+        try (var registry = open();
+             var db = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("devices.db"));
+             var sql = db.createStatement()) {
+            var device = bind(registry);
+            var id = device.deviceId();
+            var pushed = new java.util.ArrayList<DeviceAccess.Permission>();
+            var session = registry.connect(id, device.credential(), () -> {}, pushed::add).orElseThrow();
+            assertFalse(registry.resume(id));
+            assertTrue(registry.pause(id));
+            assertFalse(registry.pause(id));
+            sql.execute("CREATE TRIGGER blocked BEFORE UPDATE OF state ON devices BEGIN SELECT RAISE(ABORT,'fail'); END");
+            assertThrows(IllegalStateException.class, () -> registry.resume(id));
+            var paused = new DeviceAccess.Permission(PAUSED, 2);
+            assertEquals(paused, registry.heartbeatPermission(session, clock.instant(), nanos.get()).orElseThrow());
+            assertEquals(paused, registry.metric(session, point(session, 1, 9d), 0).join().permission());
+            assertTrue(registry.history(id, 15).isEmpty());
+            sql.execute("DROP TRIGGER blocked");
+            assertTrue(registry.resume(id));
+            assertFalse(registry.resume(id));
+            var active = new DeviceAccess.Permission(ACTIVE, 3);
+            assertEquals(List.of(paused, active), pushed);
+            assertEquals(active, registry.heartbeatPermission(session, clock.instant(), nanos.get()).orElseThrow());
+            var next = connect(registry, device);
+            assertEquals(1, registry.heartbeatPermission(next, clock.instant(), nanos.get()).orElseThrow().epoch());
+        }
+    }
+
+    @Test
     void cpuFreshnessUsesReceiptAndNeverRenewsHeartbeat() throws Exception {
         try (var registry = open()) {
             var device = bind(registry);
@@ -55,7 +84,7 @@ class DeviceRecoveryTest {
             long receipt = nanos.get();
             var zero = point(session, 2, 0d);
             nanos.addAndGet(TimeUnit.SECONDS.toNanos(1));
-            assertEquals(DeviceAccess.MetricResult.ACCEPTED, registry.metric(session, zero, receipt).get());
+            assertEquals(DeviceAccess.MetricResult.ACCEPTED, registry.metric(session, zero, receipt).get().status());
             nanos.set(receipt + TimeUnit.SECONDS.toNanos(15));
             assertEquals("FRESH", registry.cpu(id).status());
             nanos.incrementAndGet();

@@ -42,6 +42,26 @@ class CpuHistoryTest {
     }
 
     @Test
+    void d06MigratesLegacyPointsWithoutChangingDeduplicationKey() throws Exception {
+        var original = sample(1, now, 42);
+        try (var history = open(now)) {
+            assertEquals(STORED, history.append(original));
+        }
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + db()); var sql = db.createStatement()) {
+            sql.execute("ALTER TABLE cpu_point DROP COLUMN epoch");
+        }
+        try (var history = open(now)) {
+            assertEquals(original, history.latest("d", "s").orElseThrow());
+            assertEquals(DUPLICATE, history.append(original));
+            var differentEpoch = new CpuSample("d", "s", 1, original.sampledAt(), now, 42d, null, 3);
+            assertEquals(CONFLICT, history.append(differentEpoch));
+        }
+        try (var history = open(now)) {
+            assertEquals(original, history.latest("d", "s").orElseThrow());
+        }
+    }
+
+    @Test
     void d01RejectsInvalidSamples() {
         for (double n : new double[]{-1, 101, Double.NaN, Double.POSITIVE_INFINITY}) {
             assertThrows(IllegalArgumentException.class, () -> sample(1, now, n));

@@ -126,7 +126,7 @@ final class OwnerConsole {
             boolean skew = Duration.between(point.sampledAt(), point.receivedAt()).abs()
                     .compareTo(Duration.ofSeconds(10)) > 0;
             boolean gap = point.missing() != null || prior != null && (prior.missing() != null
-                    || !prior.sessionId().equals(point.sessionId())
+                    || !prior.sessionId().equals(point.sessionId()) || prior.epoch() != point.epoch()
                     || point.receivedAt().isAfter(prior.receivedAt().plusSeconds(10)));
             out.printf("sessionId=%s sequence=%d sampledAt=%s receivedAt=%s cpuPercent=%s missing=%s skew=%s gap=%s%n",
                     ID.matcher(point.sessionId()).matches() ? point.sessionId() : "-", point.sequence(), point.sampledAt(), point.receivedAt(),

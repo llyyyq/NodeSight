@@ -17,6 +17,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
@@ -32,13 +33,15 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                          Instant firstSeenAt, State state, Instant lastHeartbeatAt, HeartbeatStatus heartbeatStatus) {}
 
     private static final class Connection {
-        private State state;
+        private Permission permission;
+        private final Consumer<Permission> notify;
         private final Runnable close;
         private final DeviceSessions.Session session;
 
-        private Connection(DeviceSessions.Session session, State state, Runnable close) {
+        private Connection(DeviceSessions.Session session, State state, Runnable close, Consumer<Permission> notify) {
             this.session = session;
-            this.state = state;
+            this.permission = new Permission(state, 1);
+            this.notify = notify;
             this.close = close;
         }
     }
@@ -129,11 +132,11 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         return store.rename(deviceId, alias);
     }
 
-    public synchronized boolean pause(String deviceId) {
+    public boolean pause(String deviceId) {
         return changeState(deviceId, State.PAUSED);
     }
 
-    public synchronized boolean resume(String deviceId) {
+    public boolean resume(String deviceId) {
         return changeState(deviceId, State.ACTIVE);
     }
 
@@ -151,39 +154,51 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     }
 
     @Override
-    public CompletableFuture<MetricResult> metric(DeviceSessions.Session session, CpuSample sample, long nanos) {
+    public CompletableFuture<MetricReply> metric(DeviceSessions.Session session, CpuSample sample, long nanos) {
         return cpu.offer(session, sample, nanos);
     }
 
     @Override
     public void stopMetrics(DeviceSessions.Session session) {
-        cpu.change(session.deviceId(), session, false);
+        cpu.change(session.deviceId(), session, null, () -> true);
     }
 
     private boolean changeState(String id, State state) {
-        var connection = connections.get(id);
-        synchronized (connection == null ? this : connection) {
-            if (connection != null && connection.state == state) {
-                return false;
-            }
-            cpu.authorizing(true);
-            try {
-                if (state == State.PAUSED) {
-                    cpu.change(id, null, false);
+        Connection connection;
+        Permission next;
+        synchronized (this) {
+            connection = connections.get(id);
+            synchronized (connection == null ? this : connection) {
+                if (connection != null && connection.permission.state() == state) {
+                    return false;
                 }
-                if (!store.changeState(id, state)) {
+                next = connection == null ? null
+                        : new Permission(state, Math.incrementExact(connection.permission.epoch()));
+                if (!persistState(id, state, next)) {
                     return false;
                 }
                 if (connection != null) {
-                    connection.state = state;
+                    connection.permission = next;
                 }
-                return true;
-            } finally {
-                if (connection != null && connection.state == State.ACTIVE) {
-                    cpu.change(id, null, true);
-                }
-                cpu.authorizing(false);
             }
+        }
+        if (connection != null) {
+            try {
+                connection.notify.accept(next);
+            } catch (RuntimeException failure) {
+                System.getLogger(DeviceRegistry.class.getName()).log(System.Logger.Level.WARNING,
+                        "Device state notification failed");
+            }
+        }
+        return true;
+    }
+
+    private boolean persistState(String id, State state, Permission next) {
+        cpu.authorizing(true);
+        try {
+            return cpu.change(id, null, next, () -> store.changeState(id, state));
+        } finally {
+            cpu.authorizing(false);
         }
     }
 
@@ -192,22 +207,8 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         synchronized (this) {
             previous = connections.get(deviceId);
             synchronized (previous == null ? this : previous) {
-                boolean revoked = false;
-                cpu.authorizing(true);
-                try {
-                    cpu.change(deviceId, null, false);
-                    revoked = store.changeState(deviceId, State.REVOKED);
-                    if (!revoked) {
-                        return false;
-                    }
-                } finally {
-                    if (!revoked && previous != null && previous.state == State.ACTIVE) {
-                        cpu.change(deviceId, null, true);
-                    }
-                    cpu.authorizing(false);
-                }
-                if (previous != null) {
-                    stopMetrics(previous.session);
+                if (!persistState(deviceId, State.REVOKED, null)) {
+                    return false;
                 }
                 sessions.forget(deviceId);
                 connections.remove(deviceId);
@@ -230,7 +231,9 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     }
 
     @Override
-    public Optional<DeviceSessions.Session> connect(String deviceId, String credential, Runnable closeConnection) {
+    public Optional<DeviceSessions.Session> connect(String deviceId, String credential, Runnable closeConnection,
+                                                    Consumer<Permission> notify) {
+        Objects.requireNonNull(notify);
         Objects.requireNonNull(closeConnection);
         DeviceSessions.Session session;
         Connection previous;
@@ -244,7 +247,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                 stopMetrics(previous.session);
             }
             session = sessions.connect(deviceId);
-            connections.put(deviceId, new Connection(session, state.get(), closeConnection));
+            connections.put(deviceId, new Connection(session, state.get(), closeConnection, notify));
             cpu.attach(session, state.get() == State.ACTIVE);
         }
         closeConnection(previous);
@@ -264,7 +267,8 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
     }
 
     /** 只接受中心在入队前采集的 UTC 时刻与同进程单调时间。 */
-    public Optional<State> heartbeat(DeviceSessions.Session session, Instant receivedAt, long receivedNanos) {
+    @Override
+    public Optional<Permission> heartbeatPermission(DeviceSessions.Session session, Instant receivedAt, long receivedNanos) {
         var current = connections.get(session.deviceId());
         if (current == null) {
             return Optional.empty();
@@ -274,7 +278,7 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
                     || !sessions.heartbeat(session, receivedAt, receivedNanos)) {
                 return Optional.empty();
             }
-            return Optional.of(current.state);
+            return Optional.of(current.permission);
         }
     }
 
