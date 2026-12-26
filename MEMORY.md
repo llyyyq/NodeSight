@@ -4,9 +4,9 @@
 
 **开发继续，手测延后。** `test` 保留在 `9b1d416`，对应 Windows 同机 CPU 终端预览。用户稍后按[手测步骤](agent/README.md#windows-终端手测)验收。新开发留在 `dev`，不改变手测版本。按[交付流程](CONTRIBUTING.md#一次变更如何交付)，用户明确确认所测版本通过后，才可经 PR 合入 `master`。
 
-**M1a-2 开发版**　中心 `152fa00` 与采集端 `d85e838` 合为 `f95f9d9`，支持按本机授权联合上报 CPU 与内存。[独立复验](#联合上报独立复验)通过后，项目主理1（GPT-6 Codex）和项目主理2（Google Gemini）共同核对[架构决定](docs/architecture.md#m1a-2-设计决定)、权限、迁移、断点和两轮发行包报告，同意仅交付 `dev`。下列修复另行审查。
+**M1a-2 开发版**　中心 `152fa00` 与采集端 `d85e838` 合为 `f95f9d9`，支持按本机授权联合上报 CPU 与内存。[独立复验](#联合上报独立复验)通过后，项目主理1（GPT-6 Codex）和项目主理2（Google Gemini）共同核对[架构决定](docs/architecture.md#m1a-2-设计决定)、权限、迁移、断点和两轮发行包报告，同意仅交付 `dev`。`a962874` 已推送。后续中心修复 `29989ea` 和发行包测试修复 `180981b` 合为 `cfb1e8f`，已通过[收尾复验](#m1a-2-收尾复验)。两位主理对该候选的终审结论随交付提交记录。
 
-**后续顺序**　下一步补磁盘、网卡和 TCP 及中心健康数据，再接入所有者登录、操作记录和管理页面。每步按 [D01–D06](docs/requirements.md#91-m1a--设备和数据) 核对缺口。现有终端预览继续保持可测。
+**M1a-3a 开发中**　项目主理2（Google Gemini）提出分批方案，项目主理1（GPT-6 Codex）结合现行代码确定[开发计划](docs/architecture.md#m1a-3-开发计划)。首批在独立分支并行开发，暂以 `cfb1e8f` 为基线。基线有修订时先同步并复验。M1a-3b 统一接入三项主机指标，之后再做所有者登录、操作记录和管理页面。
 
 **`test` 手测范围（`9b1d416`）**　同一台 Windows 主机上的绑定、心跳、整机 CPU 采集、历史、短暂停与恢复、重启重连、撤销。指标 v2 用[会话内授权编号](contracts/README.md#暂停与恢复)隔离暂停前后的采样，设备接入地址保留 v1。临时服务故障允许退避重连，撤销后停止重连。
 
@@ -14,20 +14,36 @@
 
 ## 未完成事项
 
-- [ ] **发行包测试清理**　下次提测前验证中心优先正常停机，超时或写入失败再强制回收。原版 `firstHeartbeatWriteFailureRetries` 已验证恢复和撤销，JUnit 删除临时库时报告文件被占用。强停后句柄释放延迟是可能原因，持锁者未确定。独立改动 `49f0530` 的 `PackagedCpuTest` 虽然 7 项通过，审查发现显式停机和自动关闭均可能漏报中心提前退出，故阻断该改动。本轮没有观察到崩溃。功能实现2在 `180981b` 补了反例，须经 `code-review` 复查退出码、重复关闭和整组双包测试，再由两位主理终审。
-- [ ] **内存与队列边界**　功能实现1核对极大字节数下的使用率，确认可用量为零时结果恰为 100%，检查独立关闭队列时等待数、在途数与完成回执一致。按[内存契约](contracts/README.md#内存数据与去重)补验中心允许两项能力但只收到 CPU 时，内存不续期且单独断档。
+- [ ] **中心健康终端**　功能实现1按 [D05](docs/requirements.md#91-m1a--设备和数据) 实现只读 `health`。验证重启后尚无新提交、控制与指标积压、最近一分钟延迟统计、未知值和提示恢复。中心处理耗时与 D06 终端可见耗时分别验收。
+- [ ] **采样与心跳隔离**　功能实现2先验证 CPU 与可选内存的慢读取、暂停、超时和重连。阻塞时不堆积任务或拖住心跳，旧结果和基准不能影响新授权。保留[短暂停与重连](contracts/README.md#暂停与恢复)回归。
+- [ ] **磁盘与 TCP 本机验证**　采样隔离完成后，由功能实现2单独验证系统卷、选定卷失效和跨卷保护，以及双栈已建立连接数、拒权和部分不可读。此步不接入上报。
+- [ ] **三项主机指标接入**　M1a-3b 按[后续三项能力](docs/architecture.md#后续三项能力)接入磁盘、网卡和 TCP。实测旧授权与旧库、网卡换代和单向重置、各项缺失与越权、联合去重和两端发行包。确认目标标识与连接明细留在本机。
 - [ ] **升级兼容性**　下次提测前用届时的发行包复核旧凭据仅启用 CPU、旧中心不确认内存则停止上报，以及新中心的交互式联合绑定。已有[旧中心复验](#旧中心兼容性复验)范围保留。
 - [ ] **所有者访问与操作记录**　M1a 开放远程管理前，验证所有者登录及越权拒绝。按[访问和停止](docs/requirements.md#73-访问和停止)记录时间、设备代号、操作类型和结果，核对[保留与清除](docs/requirements.md#72-哪些信息会离开设备)，不得记录凭据。当前本机终端依赖操作系统权限。
 - [ ] **页面验收**　进入页面阶段后由前端实现负责。另验授权、自动刷新时限、曲线断点与缩放、中心不可达及健康页。控制台验证只覆盖接入和数据路径。
 
+## M1a-2 收尾复验
+
+`code-review`（GPT-6 Codex）在 Windows、PowerShell 7.7.1、JDK 21.0.9 复验 `cfb1e8f`。相对 `a962874` 只改动中心 2 个生产文件、5 个测试文件及采集端 1 个测试文件。以下三组命令首跑通过，专项与全量有重叠。
+
+- [x] **收尾全量构建**　验证 `.\mvnw.cmd -o -B -ntp "-Dnodesight.localCpu=true" "-Dnodesight.localMemory=true" clean verify` 通过 159 项，含 Windows CPU 与内存实采。跳过的 1 项双设备长测和 7 项发行包用例在以下两组专项中执行。
+- [x] **内存与队列边界**　验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,MemoryIntegrationTest,CpuHistoryTest,MemoryTest,CpuInboxTest,DeviceRecoveryTest#d02CpuOnly*" test` 通过 31 项，无跳过。功能实现1（GPT-6）改为先计算整数差值，再除以总量、乘 100。覆盖可用量为零、总量极大且仅用 1 字节、纯 CPU 帧不延长内存有效期及独立断档。队列关闭时拒绝等待项，已在写入的事务完成后才关库，迟到断开不再重复提交清理。内部计数由源码核对。
+- [x] **联合候选发行包**　验证 `.\mvnw.cmd -o -B -ntp -pl agent/core "-Dtest=PackagedCpuTest" "-Dnodesight.packagedCpu=true" "-Dnodesight.packagedMemory=true" test` 通过 7 项，无跳过。4 项使用真实中心和 Windows 采集端、受控输入绑定，覆盖短暂停、联合采样、重启、首写失败恢复和撤销。另 3 项使用模拟输入或进程。未发现残留测试进程或新增临时目录。
+
+**D06 回环结果**　上述中心专项用两条 WSS 连接发送合成样本。计时前，A、B 各收到一次心跳确认，A 的首个样本已入库。随后 60.012 秒内，A 重发该样本 120 次，B 的 12 个联合样本全部可查，丢失 0 个点。两端在计时期间各收到 6 次心跳确认，全程各 7 次。从 B 发送前到收到回执并完成进程内 `list` 和 `history` 查询，耗时上界最大为 12.417 毫秒。第 7 点耗时上界为 4.438 毫秒，按浮点结果 `7.000000000000001` 精确核对内存使用率。24 小时边界用可控时钟验证。未覆盖跨机、页面、Linux 实机或长期运行。
+
+- [x] **发行包测试清理**　`code-review`（GPT-6 Codex）在 Windows、JDK 21.0.9 对 `180981b` 验证 `.\mvnw.cmd -o -B -ntp -pl agent/core "-Dtest=PackagedCpuTest" "-Dnodesight.packagedCpu=true" "-Dnodesight.packagedMemory=true" test` 通过。首跑 7 项全部执行，耗时 89.85 秒，含 4 项真实双包和 3 项模拟用例。项目主理1（GPT-6 Codex）和项目主理2（Google Gemini）核对源码和报告，同意此单项仅进 `dev`。此处是合并前的单项复验。
+
+原版 `firstHeartbeatWriteFailureRetries` 已验证恢复和撤销，随后 JUnit 删除临时库时报告文件占用。首次修复 `49f0530` 可能漏报中心提前退出。功能实现2（GPT-6）用模拟进程复现退出码 7 被忽略，在 `180981b` 修正。显式停机和首次自动关闭都要求进程存活、收到停机请求后在 10 秒内以 0 退出。写入失败或超时再强制回收。早退、非零退出及超时由模拟进程覆盖，未强制真实中心崩溃。本轮未复现文件占用，持锁者仍未知。若后续回归重现，保留首份失败报告并追查占用来源。
+
 ## 联合上报独立复验
 
-**配套文档**　`code-review` 在 `f95f9d9` 上核对暂存树 `a2489f6`，仅 8 份 Markdown 有变化。`node tools/check-docs.mjs` 检查 12 份文档、389 条本地链接和 33 个验收编号，`node --test tools/check-docs.test.mjs` 通过 10 项，`git diff --cached --check` 通过。此轮不包含后续测试清理改动及终审记录。
+**配套文档**　`code-review` 核对 `a962874` 对应的最终暂存树 `178bff5`。相比代码 `f95f9d9` 仅变更 8 份 Markdown。`node tools/check-docs.mjs` 检查 12 份文档、391 条本地链接和 33 个验收编号，`node --test tools/check-docs.test.mjs` 通过 10 项，`git diff --cached --check` 通过。
 
 `code-review`（GPT-6 Codex）在 Windows、PowerShell 7、JDK 21.0.9 复核 `f95f9d9`。两端和双设备测试使用采集端提交的[同一份样例](contracts/examples/metric-v2-memory.json)。运行库数量保持中心 41、Windows 5、Linux 4，JNA 仅用于 Windows。以下专项与全量有重叠。
 
 - [x] **指标存储依赖**　验证 `.\mvnw.cmd -o -B -ntp "-Dnodesight.localCpu=true" "-Dnodesight.localMemory=true" clean verify` 通过 154 项，跳过 7 项，包含 Windows 两项实采。注册表组装存储，通过 `MetricStore` 注入队列。覆盖停机只关闭一次、授权与提交互斥、暂停换代和独立新鲜度。
-- [x] **双设备负载与可见延迟**　验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,MemoryIntegrationTest,CpuHistoryTest" test` 通过 22 项，无跳过。[D06 回环测试](center/README.md#双设备隔离测试)持续 60.007 秒。纯 CPU 端重复发送 120 次，另一端 12 个联合样本全部可查，各获 7 次心跳确认。正常端从发送前到回执、当前值与历史查询均返回的最坏耗时为 17.292 毫秒。24 小时留存边界使用可控时钟验证。已补缺实时行、单项过期、错序号反例和欢迎消息校验失败的连接回收。
+- [x] **双设备负载与可见延迟**　验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,MemoryIntegrationTest,CpuHistoryTest" test` 通过 22 项，无跳过。[D06 回环测试](center/README.md#双设备隔离测试)计时前，双方各确认一次心跳，纯 CPU 端首个样本已入库。随后 60.007 秒内，纯 CPU 端重发 120 次，另一端 12 个联合样本全部可查，双方各再确认 6 次心跳。正常端从发送前到回执、当前值与历史查询均返回的最坏耗时为 17.292 毫秒。24 小时留存边界使用可控时钟验证。已补缺实时行、单项过期、错序号反例和欢迎消息校验失败的连接回收。
 - [x] **扩展上报范围**　验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,MemoryIntegrationTest,CpuHistoryTest" test` 通过。与上一行是同一次运行。中心按绑定能力拒收越权帧，区分全缺、只有总量及有效零值。内存差异纳入同键冲突判断，验证旧库迁移、写入回滚和清理水位。旧绑定与旧中心另见[兼容性复验](#旧中心兼容性复验)。
 - [x] **联合上报发行包测试**　验证 `.\mvnw.cmd -o -B -ntp -pl agent/core "-Dtest=PackagedCpuTest" "-Dnodesight.packagedCpu=true" "-Dnodesight.packagedMemory=true" "-Dsurefire.reportNameSuffix=retry" test` 通过 6 项，无跳过。首跑未加报告后缀，5 项通过、1 项清理错误。复跑仅增加后缀以保留原报告。两轮的 `jointMemoryLifecycle` 均通过。用受控输入绑定，同版中心和 Windows 采集端实际运行。暂停跨心跳不增点，恢复后同设备在线、两项从过期转为新鲜。同会话首个新增序号有双断点，采集时间距发出恢复命令至少 5 秒，撤销后采集端退出。
 
@@ -38,7 +54,7 @@
 `code-review`（GPT-6 Codex）在 Windows、PowerShell 7.7.1、JDK 21.0.9 复核隔离候选 `946aff7`。它合并了功能实现1的 `ad0450a` 和功能实现2的 `a144509`（均为 GPT-6）。此时中心生产代码仍是 `9b1d416`，内存采样尚未连接上报通道。专项与全量有重叠。
 
 - [x] **内存采样**　验证 `.\mvnw.cmd -o -B -ntp "-Dnodesight.localMemory=true" clean verify` 通过 136 项，跳过 6 项。内存相关 9 项全部执行，涵盖 Windows 本机只读、Linux 固定输入、零值、部分缺失、权限错误和数值边界。Linux 缺少可用量时只保留总量。
-- [x] **CPU 回环隔离**　验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,CpuHistoryTest#d06*" test` 通过 8 项，无跳过。两个同名设备使用独立绑定和真实回环 WSS 发送合成 CPU 样本。60.002 秒内，一端重复发送 120 次，历史仍只有首条，原值按时过期。另一端 12 个点均可查，双方各收到 7 次心跳确认，未出现误超时。另用可控时钟验证 24 小时保留边界及清理后重放。
+- [x] **CPU 回环隔离**　验证 `.\mvnw.cmd -o -B -ntp -pl center "-Dnodesight.d06=true" "-Dtest=DeviceIsolationTest,CpuHistoryTest#d06*" test` 通过 8 项，无跳过。两个同名设备使用独立绑定和真实回环 WSS 发送合成 CPU 样本。计时前，双方各确认一次心跳，一端首个样本已入库。随后 60.002 秒内，该端重发 120 次，历史仍只有首条，原值按时过期。另一端 12 个点均可查，双方各再确认 6 次心跳，未出现误超时。另用可控时钟验证 24 小时保留边界及清理后重放。
 
 从正常端每次发送前到收到回执并完成中心进程内的 `list` 和 `history` 两次查询，12 个点中的最大耗时为 22.820 毫秒。该值包含网络回环和命令处理，仅反映本轮终端可见时间上界。浏览器和跨机网络尚未覆盖。
 
