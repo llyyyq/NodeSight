@@ -5,7 +5,11 @@ import com.sun.jna.Native;
 import io.github.llyyyq.nodesight.agent.core.DiskSampler;
 import org.junit.jupiter.api.Test;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.StringReader;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.nio.file.AccessDeniedException;
 import java.util.function.Supplier;
 import java.util.UUID;
@@ -391,6 +395,124 @@ class LinuxVolumeSnapshotTest {
         }
     }
 
+    private enum Fault { DENIED, IO, DEVICE, FD }
+
+    private static final class Table extends Proc {
+        private static final Path ROOT = Path.of(java.io.File.separatorChar == '\\' ? "C:/data" : "/data");
+        private final PathStore store = new PathStore(Change.NONE);
+        private int id = 35;
+        private int changeAt, lookups;
+        private boolean changed, injected;
+        private Fault fault;
+
+        Table() {
+            super(ROOT, true);
+        }
+
+        LinuxDisk disk() {
+            return new LinuxDisk("/data", this, () -> store);
+        }
+
+        @Override
+        BufferedReader reader(String file) {
+            boolean descriptor = file.equals("/proc/self/fdinfo/17");
+            if (descriptor == (fault == Fault.FD)) {
+                injected = ++lookups == changeAt;
+            }
+            boolean other = injected && changed;
+            String row = descriptor ? "mnt_id: " + (other ? 37 : id)
+                    : (other ? "37 1 8:2" : id + " 1 8:1") + " / " + ROOT.toString().replace("\\", "\\134")
+                    + " rw - ext4 /dev/" + (other ? "b" : "a") + " rw";
+            return new BufferedReader(new StringReader(row));
+        }
+
+        private int failedLookups;
+
+        @Override
+        Path realPath() throws IOException {
+            if (injected && fault == Fault.DENIED) {
+                failedLookups++;
+                throw new AccessDeniedException("");
+            }
+            return ROOT;
+        }
+
+        @Override
+        Node attributes(Path path, long mount, LinkOption... options) throws IOException {
+            if (injected) {
+                failedLookups++;
+                if (fault == Fault.DEVICE) {
+                    return new Node(mount, 999, 2, true);
+                }
+                throw new IOException();
+            }
+            return new Node(mount, 2049, 2, true);
+        }
+
+        void inject(Fault fault, int step, boolean changed) {
+            this.fault = fault;
+            this.changed = changed;
+            changeAt = step;
+            lookups = 0;
+            injected = false;
+        }
+    }
+
+    @Test
+    void mountRecordPrecedesPathFailures() throws IOException {
+        for (var fault : List.of(Fault.DENIED, Fault.IO, Fault.DEVICE)) {
+            for (int step = 1; step <= 5; step++) {
+                checkObservation(fault, step);
+            }
+        }
+    }
+
+    @Test
+    void descriptorMountIdPrecedesAttributeFailure() throws IOException {
+        checkObservation(Fault.FD, 1);
+        checkObservation(Fault.FD, 2);
+    }
+
+    private void checkObservation(Fault fault, int step) throws IOException {
+        var table = new Table();
+        var disk = table.disk();
+        var saved = disk.bindTarget(table.store);
+        var running = disk.openTarget(saved, table.store);
+        assertEquals(COMPLETE_A, running.sample());
+        table.inject(fault, step, true);
+        assertInstanceOf(DiskSampler.Missing.class, running.sample());
+        assertEquals(step, table.lookups);
+        table.inject(null, 0, false);
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        assertEquals(0, table.failedLookups);
+        int opens = 2 + (fault == Fault.FD || step >= 3 ? 1 : 0);
+        int stats = 2 + ((fault == Fault.FD ? step == 2 : step >= 4) ? 1 : 0);
+        table.store.check(opens, stats, opens);
+        assertEquals(COMPLETE_A, disk.openTarget(saved, table.store).sample());
+        table.store.check(opens + 1, stats + 1, opens + 1);
+    }
+
+    @Test
+    void sameMountCanRecoverAndFailedFirstAttemptDoesNotPinId() throws IOException {
+        for (var fault : Fault.values()) {
+            var table = new Table();
+            var disk = table.disk();
+            var saved = disk.bindTarget(table.store);
+            var running = disk.openTarget(saved, table.store);
+            table.inject(fault, fault == Fault.FD ? 2 : 5, false);
+            assertInstanceOf(DiskSampler.Missing.class, running.sample());
+            table.id = 73;
+            table.inject(null, 0, false);
+            assertEquals(COMPLETE_A, running.sample());
+            table.inject(fault, 1, false);
+            assertInstanceOf(DiskSampler.Missing.class, running.sample());
+            table.inject(null, 0, false);
+            assertEquals(COMPLETE_A, running.sample());
+            assertEquals(2, table.failedLookups);
+            assertEquals(table.store.opens, table.store.closes);
+        }
+    }
+
     private enum Change { NONE, AT_OPEN, PERSISTENT, TEMPORARY }
 
     private static final Identity A = new Identity(new Mount(35, 2049, "/", "ext4", "/dev/a"), 2);
@@ -452,7 +574,7 @@ class LinuxVolumeSnapshotTest {
         private int untilFault;
         private IOException fault;
 
-        public Identity current() throws IOException {
+        public Identity current(String expected) throws IOException {
             if (untilFault > 0 && --untilFault == 0) {
                 if (fault != null) {
                     throw fault;
@@ -489,7 +611,7 @@ class LinuxVolumeSnapshotTest {
             return 17;
         }
 
-        public Node descriptor(int fd) throws IOException {
+        public Node descriptor(int fd, long expectedId) throws IOException {
             assertEquals(17, fd);
             if (noDescriptor) {
                 return null;

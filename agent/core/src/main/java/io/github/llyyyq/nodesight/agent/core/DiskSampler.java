@@ -6,6 +6,12 @@ import java.nio.file.AccessDeniedException;
 public final class DiskSampler {
     public interface Source {
         String identity() throws IOException;
+
+        /** 入口传已锁定身份，末检传本轮身份。允许来源在后续查询前识别冲突。 */
+        default String identity(String expected) throws IOException {
+            return identity();
+        }
+
         Value capacity(String identity) throws IOException;
     }
 
@@ -66,7 +72,7 @@ public final class DiskSampler {
             return selectionFailure;
         }
         try {
-            String current = source.identity();
+            String current = source.identity(selected);
             if (current == null || current.isBlank()) {
                 return unavailable();
             }
@@ -74,7 +80,7 @@ public final class DiskSampler {
                 return changed();
             }
             Value value = source.capacity(current);
-            String after = source.identity();
+            String after = source.identity(current);
             if (after == null || after.isBlank()) {
                 return unavailable();
             }

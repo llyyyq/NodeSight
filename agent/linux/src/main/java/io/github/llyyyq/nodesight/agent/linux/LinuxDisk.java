@@ -19,14 +19,24 @@ public final class LinuxDisk implements DiskSampler.Source {
     private static final Set<String> LOCAL = Set.of("ext2", "ext3", "ext4", "xfs", "btrfs",
             "f2fs", "vfat", "exfat", "ntfs3");
 
-    record Mount(long id, long device, String root, String type, String source) {}
+    record Mount(long id, long device, String root, String type, String source) {
+        String key() {
+            return id + " " + device + " " + root + " " + type + " " + source;
+        }
+
+        boolean matchesKey(String expected) {
+            // 末段为 inode；此前的完整挂载记录可在访问路径之前核对。
+            int end = expected.lastIndexOf(' ');
+            return end > 0 && key().equals(expected.substring(0, end));
+        }
+    }
+
     record Node(long mountId, long device, long inode, boolean directory) {}
 
     record Identity(Mount mount, long inode) {
         String key() {
             // mountinfo 的路径字段已转义；只在核心的选卷比较边界编码。
-            return mount.id() + " " + mount.device() + " " + mount.root() + " " + mount.type()
-                    + " " + mount.source() + " " + inode;
+            return mount.key() + " " + inode;
         }
 
         boolean matches(Node node) {
@@ -36,8 +46,8 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     interface Access {
-        Identity current() throws IOException;
-        Node descriptor(int fd) throws IOException;
+        Identity current(String expected) throws IOException;
+        Node descriptor(int fd, long expectedId) throws IOException;
     }
 
     private final String path;
@@ -64,8 +74,13 @@ public final class LinuxDisk implements DiskSampler.Source {
 
     @Override
     public String identity() throws IOException {
+        return identity(null);
+    }
+
+    @Override
+    public String identity(String expected) throws IOException {
         loader.get();
-        var current = access.current();
+        var current = access.current(expected);
         return current == null ? null : current.key();
     }
 
@@ -110,7 +125,7 @@ public final class LinuxDisk implements DiskSampler.Source {
     Target bindTarget(Mapping mapping) throws IOException {
         try {
             loader.get();
-            var selected = access.current();
+            var selected = access.current(null);
             if (selected == null) {
                 throw new IOException();
             }
@@ -132,6 +147,11 @@ public final class LinuxDisk implements DiskSampler.Source {
                 return LinuxDisk.this.identity();
             }
 
+            @Override
+            public String identity(String expected) throws IOException {
+                return LinuxDisk.this.identity(expected);
+            }
+
             public DiskSampler.Value capacity(String identity) throws IOException {
                 return snapshot(identity, mapping, target).value();
             }
@@ -146,7 +166,7 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     private Snapshot snapshot(String identity, Mapping mapping, Target expected) throws IOException {
-        var selected = access.current();
+        var selected = access.current(identity);
         if (selected == null) {
             throw new DiskSampler.IdentityUnavailableException();
         }
@@ -222,14 +242,14 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     private void verify(Identity selected, int fd) throws IOException {
-        var node = access.descriptor(fd);
+        var node = access.descriptor(fd, selected.mount().id());
         if (node == null) {
             throw new DiskSampler.IdentityUnavailableException();
         }
         if (!selected.matches(node)) {
             throw new DiskSampler.TargetChangedException();
         }
-        var current = access.current();
+        var current = access.current(selected.key());
         if (current == null) {
             throw new DiskSampler.IdentityUnavailableException();
         }
@@ -238,17 +258,39 @@ public final class LinuxDisk implements DiskSampler.Source {
         }
     }
 
-    private record Proc(Path root, boolean reopening) implements Access {
+    static class Proc implements Access {
+        private final Path root;
+        private final boolean reopening;
+
+        Proc(Path root, boolean reopening) {
+            this.root = root;
+            this.reopening = reopening;
+        }
+
+        BufferedReader reader(String file) throws IOException {
+            return Files.newBufferedReader(Path.of(file));
+        }
+
+        Path realPath() throws IOException {
+            return root.toRealPath();
+        }
+
         @Override
-        public Identity current() throws IOException {
+        public Identity current(String expected) throws IOException {
             if (!root.isAbsolute() || !root.equals(root.normalize()) || !root.equals(Path.of(root.toString()))) {
                 return null;
             }
             Mount mount;
-            try (var reader = Files.newBufferedReader(Path.of("/proc/self/mountinfo"))) {
+            try (var reader = reader("/proc/self/mountinfo")) {
                 mount = reopening ? observeMount(reader, root.toString()) : mount(reader, root.toString());
+                if (mount == null) {
+                    return null;
+                }
+                if (expected != null && !mount.matchesKey(expected)) {
+                    throw new DiskSampler.TargetChangedException();
+                }
             }
-            if (mount == null || !root.equals(root.toRealPath())) {
+            if (!root.equals(realPath())) {
                 return null;
             }
             var node = attributes(root, mount.id(), LinkOption.NOFOLLOW_LINKS);
@@ -259,14 +301,18 @@ public final class LinuxDisk implements DiskSampler.Source {
         }
 
         @Override
-        public Node descriptor(int fd) throws IOException {
-            try (var reader = Files.newBufferedReader(Path.of("/proc/self/fdinfo/" + fd))) {
+        public Node descriptor(int fd, long expectedId) throws IOException {
+            try (var reader = reader("/proc/self/fdinfo/" + fd)) {
+                long id = mountId(reader);
+                if (id != expectedId) {
+                    throw new DiskSampler.TargetChangedException();
+                }
                 // 必须跟随 procfs 的描述符链接，而不是读取链接自身。
-                return attributes(Path.of("/proc/self/fd/" + fd), mountId(reader));
+                return attributes(Path.of("/proc/self/fd/" + fd), id);
             }
         }
 
-        private static Node attributes(Path path, long id, LinkOption... options) throws IOException {
+        Node attributes(Path path, long id, LinkOption... options) throws IOException {
             var attrs = Files.readAttributes(path, "unix:dev,ino,isDirectory", options);
             return new Node(id, (long) attrs.get("dev"), (long) attrs.get("ino"),
                     Boolean.TRUE.equals(attrs.get("isDirectory")));
