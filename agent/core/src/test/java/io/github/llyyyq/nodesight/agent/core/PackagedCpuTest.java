@@ -233,9 +233,10 @@ class PackagedCpuTest {
                 var paused = history(center.command(query));
                 awaitPausedHeartbeat(center);
                 assertTrue(paused.keySet().equals(history(center.command(query)).keySet()));
+                Instant resume = Instant.now();
                 center.change("resume", id);
                 assertTrue(jointStatus(center.command("list"), id, "STALE"));
-                center.await(query, rows -> resumedJoint(paused, rows), "first joint sample after resume");
+                center.await(query, rows -> resumedJoint(paused, resume, rows), "first joint sample after resume");
                 center.await("list", rows -> jointStatus(rows, id, "FRESH"), "recovered memory");
                 center.change("revoke", id);
                 assertTrue(agent.waitFor(12, TimeUnit.SECONDS));
@@ -248,7 +249,7 @@ class PackagedCpuTest {
 
     private static boolean jointStatus(String rows, String id, String status) {
         return rows.lines().anyMatch(row -> id.equals(value(row, "deviceId"))
-                && "ONLINE".equals(value(row, "heartbeatStatus"))
+                && "ACTIVE".equals(value(row, "state")) && "ONLINE".equals(value(row, "heartbeatStatus"))
                 && status.equals(value(row, "metricStatus")) && status.equals(value(row, "memoryStatus"))
                 && timestamp(row, "lastHeartbeatAt") && timestamp(row, "lastMetricAt")
                 && timestamp(row, "lastMemoryAt") && jointSample(row));
@@ -263,7 +264,7 @@ class PackagedCpuTest {
         }
     }
 
-    private static boolean resumedJoint(Map<Key, Boolean> paused, String rows) {
+    private static boolean resumedJoint(Map<Key, Boolean> paused, Instant resume, String rows) {
         var keys = history(rows).keySet();
         if (paused.isEmpty() || !keys.containsAll(paused.keySet())) {
             return false;
@@ -278,6 +279,7 @@ class PackagedCpuTest {
                 .filter(row -> !paused.containsKey(new Key(session, field(row, "sequence"))))
                 .min(java.util.Comparator.comparingLong(row -> Long.parseLong(field(row, "sequence"))));
         return first.filter(row -> Long.parseLong(field(row, "sequence")) > last
+                && !Instant.parse(field(row, "sampledAt")).isBefore(resume.plusSeconds(5))
                 && "true".equals(field(row, "gap")) && "true".equals(field(row, "memoryGap"))
                 && jointSample(row)).isPresent();
     }
@@ -362,7 +364,7 @@ class PackagedCpuTest {
     void jointEvidence() {
         String values = " cpuPercent=0 memoryTotalBytes=8 memoryAvailableBytes=2 memoryUsedPercent=75";
         String time = "2026-12-26T00:00:00Z";
-        String row = "deviceId=a heartbeatStatus=ONLINE metricStatus=FRESH memoryStatus=FRESH"
+        String row = "deviceId=a state=ACTIVE heartbeatStatus=ONLINE metricStatus=FRESH memoryStatus=FRESH"
                 + " lastHeartbeatAt=" + time + " lastMetricAt=" + time + " lastMemoryAt=" + time + values;
         assertTrue(jointStatus(row, "a", "FRESH"));
         assertTrue(jointStatus(row.replace("FRESH", "STALE"), "a", "STALE"));
@@ -383,15 +385,22 @@ class PackagedCpuTest {
 
         String old = "sessionId=a sequence=2 gap=false\n";
         var paused = history("samples=1\n" + old);
-        String next = "sessionId=a sequence=3 gap=true memoryGap=true" + values + "\n";
+        Instant resume = Instant.parse(time);
+        Instant boundary = resume.plusSeconds(5);
+        String next = "sessionId=a sequence=3 gap=true memoryGap=true sampledAt=" + boundary + values + "\n";
         String both = "samples=2\n" + old + next;
-        assertTrue(resumedJoint(paused, both));
-        assertFalse(resumedJoint(paused, both.replace("sessionId=a sequence=3", "sessionId=b sequence=3")));
-        assertFalse(resumedJoint(paused, both.replace("sequence=3", "sequence=1")));
-        String later = next.replace("sequence=3", "sequence=4");
+        assertTrue(resumedJoint(paused, resume, both));
+        assertFalse(resumedJoint(paused, resume, both.replace("sessionId=a sequence=3", "sessionId=b sequence=3")));
+        assertFalse(resumedJoint(paused, resume, both.replace("sequence=3", "sequence=1")));
+        String later = next.replace("sequence=3", "sequence=4")
+                .replace(boundary.toString(), resume.plusSeconds(10).toString());
+        String early = next.replace(boundary.toString(), boundary.minusNanos(1).toString());
+        assertFalse(resumedJoint(paused, resume, "samples=2\n" + old + early));
+        assertFalse(resumedJoint(paused, resume, "samples=3\n" + later + early + old));
+        assertFalse(jointStatus(row.replace("ACTIVE", "PAUSED").replace("FRESH", "STALE"), "a", "STALE"));
         for (String bad : new String[]{next.replace("gap=true", "gap=false"),
                 next.replace("memoryGap=true", "memoryGap=false"), next.replace(values, "")}) {
-            assertFalse(resumedJoint(paused, "samples=3\n" + later + bad + old));
+            assertFalse(resumedJoint(paused, resume, "samples=3\n" + later + bad + old));
         }
     }
 
