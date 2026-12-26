@@ -416,9 +416,39 @@ class MemoryIntegrationTest {
         }
     }
 
+    // 按原文定位，替换前就验证唯一性；零换零也必须命中。
+    private static String replaceOnce(String text, String source, String replacement) {
+        int start = text.indexOf(source);
+        assertTrue(start >= 0, () -> "未找到样例片段 " + source);
+        assertEquals(start, text.lastIndexOf(source), () -> "样例片段不唯一 " + source);
+        return text.substring(0, start) + replacement + text.substring(start + source.length());
+    }
+
+    private static String number(String frame, String key, String token) {
+        String original = switch (key) {
+            case "cpuPercent" -> "42.5";
+            case "networkRxBytesPerSec", "tcpEstablished" -> "0";
+            case "networkTxBytesPerSec" -> "12.25";
+            case "diskTotalBytes" -> "53687091200";
+            default -> throw new AssertionError(key);
+        };
+        String prefix = "\"" + key + "\": ";
+        String end = key.equals("tcpEstablished") ? "\n" : ",";
+        return replaceOnce(frame, prefix + original + end, prefix + token + end);
+    }
+
+    @Test
+    void d01RawEditsRequireExactlyOneSource() {
+        var rx = "\"networkRxBytesPerSec\": 0,";
+        assertEquals(rx, number(rx, "networkRxBytesPerSec", "0"));
+        assertThrows(AssertionError.class, () -> number("\"networkRxBytesPerSec\":0,", "networkRxBytesPerSec", "0"));
+        assertThrows(AssertionError.class, () -> number(rx + rx, "networkRxBytesPerSec", "0"));
+    }
+
     private String raw(Connection c) throws Exception {
-        return Files.readString(Path.of("../contracts/examples/metric-v2-full.json"))
-                .replace("demo-device-01", c.deviceId()).replace("demo-session-01", c.sessionId().toString());
+        var sample = Files.readString(Path.of("../contracts/examples/metric-v2-full.json"));
+        var device = replaceOnce(sample, "\"demo-device-01\"", "\"" + c.deviceId() + "\"");
+        return replaceOnce(device, "\"demo-session-01\"", "\"" + c.sessionId() + "\"");
     }
 
     @Test
@@ -433,9 +463,8 @@ class MemoryIntegrationTest {
                 "tcpEstablished\": 0.0", "diskTotalBytes\": 1e3", "cpuPercent\": 1, \"cpuPercent\": 2")) {
             try (var c = network.connect(device)) {
                 c.heartbeat("ACTIVE");
-                var key = replacement.substring(0, replacement.indexOf('"'));
-                var frame = raw(c).replaceFirst(key + "\": [0-9.]+", replacement);
-                assertTrue(frame.contains(replacement));
+                var parts = replacement.split("\": ", 2);
+                var frame = number(raw(c), parts[0], parts[1]);
                 c.peer().send(frame);
                 c.peer().expectClosed(1008);
                 assertTrue(registry.history(c.deviceId(), 15).isEmpty());
@@ -449,17 +478,16 @@ class MemoryIntegrationTest {
     @Test
     void d01RawZeroScientificAndSubnormalNumbersRemainValid() throws Exception {
         try (var c = open("cpu", "memory", "disk", "network", "tcp")) {
-            var original = raw(c).replace("42.5", "1e2").replace("12.25", "5e-324");
+            var original = number(number(raw(c), "cpuPercent", "1e2"), "networkTxBytesPerSec", "5e-324");
             for (var zero : List.of("0", "-0", "-0.0", "-0e-400")) {
-                c.peer().send(original.replace("networkRxBytesPerSec\": 0",
-                        "networkRxBytesPerSec\": " + zero + ", \"future\": 1e-400"));
+                c.peer().send(number(original, "networkRxBytesPerSec", zero + ", \"future\": 1e-400"));
                 assertEquals(zero.equals("0") ? "ACCEPTED" : "DUPLICATE", c.peer().read().path("status").asText());
             }
             var row = registry.history(c.deviceId(), 15).getFirst();
             assertEquals(100d, row.cpuPercent());
             assertEquals(0d, row.host().network().rx().bytesPerSec());
             assertEquals(Double.MIN_VALUE, row.host().network().tx().bytesPerSec());
-            c.peer().send(original + "{}");
+            c.peer().send(replaceOnce(original, "\n}\n", "\n}\n{}"));
             c.peer().expectClosed(1008);
         }
     }
@@ -467,16 +495,16 @@ class MemoryIntegrationTest {
     @Test
     void d01RawUnknownNumbersDoNotAffectIdentity() throws Exception {
         try (var c = open("cpu", "memory", "disk", "network", "tcp")) {
-            var original = raw(c).replace("cpuPercent", "cpu\\u0050ercent");
+            var original = replaceOnce(raw(c), "\"cpuPercent\"", "\"cpu\\u0050ercent\"");
             var huge = "1e999999999999999999999";
             var nested = "[{\"metrics\":{\"cpuPercent\":" + huge + "},\"networkRxBytesPerSec\":-1}]";
-            c.peer().send(original.replace("\"metrics\": {", "\"metrics\": {\"future\":" + huge + ","));
+            c.peer().send(replaceOnce(original, "\"metrics\": {", "\"metrics\": {\"future\":" + huge + ","));
             var accepted = c.peer().read();
             assertEquals("ACCEPTED", accepted.path("status").asText());
             assertEquals(4, accepted.size());
             var before = registry.history(c.deviceId(), 15);
             for (var extension : List.of(nested, "")) {
-                c.peer().send(extension.isEmpty() ? original : original.replace("\"metrics\": {",
+                c.peer().send(extension.isEmpty() ? original : replaceOnce(original, "\"metrics\": {",
                         "\"metrics\": {\"future\":" + extension + ","));
                 var ack = c.peer().read();
                 assertEquals("DUPLICATE", ack.path("status").asText());
@@ -493,8 +521,8 @@ class MemoryIntegrationTest {
     void d01RawZeroIgnoresExponentMagnitude() throws Exception {
         try (var c = open("cpu", "memory", "disk", "network", "tcp")) {
             for (var zero : List.of("0e999999999999999999999", "-0e-999999999999999999999", "0")) {
-                c.peer().send(raw(c).replace("42.5", zero).replace("12.25", zero)
-                        .replace("networkRxBytesPerSec\": 0", "networkRxBytesPerSec\": " + zero));
+                var frame = number(number(raw(c), "cpuPercent", zero), "networkTxBytesPerSec", zero);
+                c.peer().send(number(frame, "networkRxBytesPerSec", zero));
                 assertEquals(zero.startsWith("0e") ? "ACCEPTED" : "DUPLICATE", c.peer().read().path("status").asText());
             }
             var rows = registry.history(c.deviceId(), 15);
@@ -511,9 +539,9 @@ class MemoryIntegrationTest {
         for (var field : List.of("\"future\":{\"x\":1,\"x\":2}", "\"future\":1e+",
                 "\"future\":01", "\"tcpEstablished\":0e0", "\"cpu\\u0050ercent\":1e-999999999999999999999")) {
             try (var c = open("cpu", "memory", "disk", "network", "tcp")) {
-                var frame = raw(c).replace("\"tcpEstablished\": 0", field);
+                var frame = replaceOnce(raw(c), "\"tcpEstablished\": 0\n", field + "\n");
                 if (field.startsWith("\"cpu")) {
-                    frame = frame.replace("\"cpuPercent\": 42.5,", "");
+                    frame = replaceOnce(frame, "\"cpuPercent\": 42.5,", "");
                 }
                 c.peer().send(frame);
                 c.peer().expectClosed(1008);
