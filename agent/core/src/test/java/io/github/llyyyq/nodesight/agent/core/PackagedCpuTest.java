@@ -226,7 +226,7 @@ class PackagedCpuTest {
             Process agent = runAgent();
             try {
                 String query = "history " + id + " 15";
-                center.await("list", PackagedCpuTest::jointFresh, "joint CPU and memory");
+                center.await("list", rows -> jointStatus(rows, id, "FRESH"), "joint CPU and memory");
                 var first = center.command(query);
                 assertTrue(first.lines().anyMatch(PackagedCpuTest::jointSample));
                 center.change("pause", id);
@@ -234,13 +234,9 @@ class PackagedCpuTest {
                 awaitPausedHeartbeat(center);
                 assertTrue(paused.keySet().equals(history(center.command(query)).keySet()));
                 center.change("resume", id);
-                assertTrue("STALE".equals(field(center.command("list"), "memoryStatus")));
-                center.await(query, rows -> rows.lines().filter(PackagedCpuTest::jointSample).anyMatch(row -> {
-                    var key = new Key(field(row, "sessionId"), field(row, "sequence"));
-                    return !paused.containsKey(key) && "true".equals(field(row, "memoryGap"))
-                            && "true".equals(field(row, "gap"));
-                }), "joint sample after resume");
-                center.await("list", PackagedCpuTest::jointFresh, "recovered memory");
+                assertTrue(jointStatus(center.command("list"), id, "STALE"));
+                center.await(query, rows -> resumedJoint(paused, rows), "first joint sample after resume");
+                center.await("list", rows -> jointStatus(rows, id, "FRESH"), "recovered memory");
                 center.change("revoke", id);
                 assertTrue(agent.waitFor(12, TimeUnit.SECONDS));
                 assertEquals(1, agent.exitValue());
@@ -250,20 +246,50 @@ class PackagedCpuTest {
         }
     }
 
-    private static boolean jointFresh(String rows) {
-        return fresh(rows) && "FRESH".equals(field(rows, "memoryStatus"))
-                && !"-".equals(field(rows, "lastMemoryAt")) && jointSample(rows);
+    private static boolean jointStatus(String rows, String id, String status) {
+        return rows.lines().anyMatch(row -> id.equals(value(row, "deviceId"))
+                && "ONLINE".equals(value(row, "heartbeatStatus"))
+                && status.equals(value(row, "metricStatus")) && status.equals(value(row, "memoryStatus"))
+                && timestamp(row, "lastHeartbeatAt") && timestamp(row, "lastMetricAt")
+                && timestamp(row, "lastMemoryAt") && jointSample(row));
+    }
+
+    private static boolean timestamp(String row, String name) {
+        try {
+            Instant.parse(value(row, name));
+            return true;
+        } catch (java.time.format.DateTimeParseException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean resumedJoint(Map<Key, Boolean> paused, String rows) {
+        var keys = history(rows).keySet();
+        if (paused.isEmpty() || !keys.containsAll(paused.keySet())) {
+            return false;
+        }
+        String session = paused.keySet().iterator().next().session();
+        if (keys.stream().anyMatch(key -> !session.equals(key.session()))) {
+            return false;
+        }
+        long last = paused.keySet().stream().mapToLong(key -> Long.parseLong(key.sequence())).max().orElseThrow();
+        // 先取首个新增序号，再校验数值和缺口，不能跳过缺失点。
+        var first = rows.lines().filter(row -> row.contains("sessionId="))
+                .filter(row -> !paused.containsKey(new Key(session, field(row, "sequence"))))
+                .min(java.util.Comparator.comparingLong(row -> Long.parseLong(field(row, "sequence"))));
+        return first.filter(row -> Long.parseLong(field(row, "sequence")) > last
+                && "true".equals(field(row, "gap")) && "true".equals(field(row, "memoryGap"))
+                && jointSample(row)).isPresent();
     }
 
     private static boolean jointSample(String row) {
-        if (!sample(row)) {
-            return false;
-        }
         try {
-            long total = Long.parseLong(field(row, "memoryTotalBytes"));
-            long available = Long.parseLong(field(row, "memoryAvailableBytes"));
-            double used = Double.parseDouble(field(row, "memoryUsedPercent"));
-            return total > 0 && available >= 0 && available <= total
+            double cpu = Double.parseDouble(value(row, "cpuPercent"));
+            long total = Long.parseLong(value(row, "memoryTotalBytes"));
+            long available = Long.parseLong(value(row, "memoryAvailableBytes"));
+            double used = Double.parseDouble(value(row, "memoryUsedPercent"));
+            return cpu >= 0 && cpu <= 100 && used >= 0 && used <= 100
+                    && total > 0 && available >= 0 && available <= total
                     && Math.abs(used - (total - available) / (double) total * 100) <= 0.01;
         } catch (NumberFormatException missing) {
             return false;
@@ -282,10 +308,15 @@ class PackagedCpuTest {
 
     private record Key(String session, String sequence) {}
 
-    private static String field(String row, String name) {
+    private static String value(String row, String name) {
         var match = Pattern.compile("(?:^|\\s)" + name + "=(\\S+)").matcher(row);
-        assertTrue(match.find(), "Missing history field " + name);
-        return match.group(1);
+        return match.find() ? match.group(1) : "";
+    }
+
+    private static String field(String row, String name) {
+        String result = value(row, name);
+        assertFalse(result.isEmpty(), "Missing history field " + name);
+        return result;
     }
 
     private static Map<Key, Boolean> history(String response) {
@@ -325,6 +356,43 @@ class PackagedCpuTest {
         assertFalse(restarted(old, history(both.replace("gap=true", "gap=false"))));
         assertFalse(restarted(old, history(both.replace("sequence=1 sessionId=b", "sequence=2 sessionId=b"))));
         assertTrue(restarted(old, history(both)));
+    }
+
+    @Test
+    void jointEvidence() {
+        String values = " cpuPercent=0 memoryTotalBytes=8 memoryAvailableBytes=2 memoryUsedPercent=75";
+        String time = "2026-12-26T00:00:00Z";
+        String row = "deviceId=a heartbeatStatus=ONLINE metricStatus=FRESH memoryStatus=FRESH"
+                + " lastHeartbeatAt=" + time + " lastMetricAt=" + time + " lastMemoryAt=" + time + values;
+        assertTrue(jointStatus(row, "a", "FRESH"));
+        assertTrue(jointStatus(row.replace("FRESH", "STALE"), "a", "STALE"));
+        for (String name : new String[]{"metricStatus", "memoryStatus"}) {
+            String mixed = row.replace(name + "=FRESH", name + "=STALE");
+            assertFalse(jointStatus(mixed, "a", "FRESH"));
+            assertFalse(jointStatus(mixed, "a", "STALE"));
+            assertFalse(jointStatus(mixed + "\n" + row.replace("deviceId=a", "deviceId=b"), "a", "FRESH"));
+        }
+        assertFalse(jointStatus(row.replace("ONLINE", "OFFLINE"), "a", "FRESH"));
+        assertFalse(jointStatus(row.replace(" cpuPercent", "\ncpuPercent"), "a", "FRESH"));
+        assertFalse(jointStatus(row.replace("cpuPercent=0", "cpuPercent=101"), "a", "FRESH"));
+        assertFalse(jointStatus(row.replace("cpuPercent=0", "cpuPercent=- cpu=0"), "a", "FRESH"));
+        assertFalse(jointStatus(row.replace("Percent=75", "Percent=25"), "a", "FRESH"));
+        for (String name : new String[]{"lastHeartbeatAt", "lastMetricAt", "lastMemoryAt"}) {
+            assertFalse(jointStatus(row.replace(name + "=" + time, name + "=-"), "a", "FRESH"));
+        }
+
+        String old = "sessionId=a sequence=2 gap=false\n";
+        var paused = history("samples=1\n" + old);
+        String next = "sessionId=a sequence=3 gap=true memoryGap=true" + values + "\n";
+        String both = "samples=2\n" + old + next;
+        assertTrue(resumedJoint(paused, both));
+        assertFalse(resumedJoint(paused, both.replace("sessionId=a sequence=3", "sessionId=b sequence=3")));
+        assertFalse(resumedJoint(paused, both.replace("sequence=3", "sequence=1")));
+        String later = next.replace("sequence=3", "sequence=4");
+        for (String bad : new String[]{next.replace("gap=true", "gap=false"),
+                next.replace("memoryGap=true", "memoryGap=false"), next.replace(values, "")}) {
+            assertFalse(resumedJoint(paused, "samples=3\n" + later + bad + old));
+        }
     }
 
     private static boolean fresh(String rows) {
