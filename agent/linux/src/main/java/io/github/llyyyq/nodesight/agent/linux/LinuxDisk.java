@@ -4,10 +4,14 @@ import io.github.llyyyq.nodesight.agent.core.DiskSampler;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 /** 只选择明确的本地块设备挂载点，不沿路径向上寻找可用卷。 */
@@ -51,7 +55,11 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     public static DiskSampler select(Path mountPoint) {
-        return new DiskSampler(new LinuxDisk(mountPoint.toString(), new Proc(mountPoint), LinuxVolume::systemLibrary));
+        return new DiskSampler(local(mountPoint));
+    }
+
+    private static LinuxDisk local(Path mountPoint) {
+        return new LinuxDisk(mountPoint.toString(), new Proc(mountPoint), LinuxVolume::systemLibrary);
     }
 
     @Override
@@ -61,23 +69,153 @@ public final class LinuxDisk implements DiskSampler.Source {
         return current == null ? null : current.key();
     }
 
+    public record Target(String mountPoint, String mountRoot, String fileSystem, long inode, UUID fileSystemUuid) {
+        public Target {
+            if (!absolute(mountPoint) || !absolute(mountRoot) || !"ext4".equals(fileSystem) || inode <= 0
+                    || fileSystemUuid == null || fileSystemUuid.equals(new UUID(0, 0))) {
+                throw new IllegalArgumentException();
+            }
+        }
+
+        private static boolean absolute(String path) {
+            if (path == null || !path.startsWith("/") || path.indexOf('\0') >= 0) {
+                return false;
+            }
+            if (!path.equals("/")) {
+                for (String part : path.substring(1).split("/", -1)) {
+                    if (part.isEmpty() || part.equals(".") || part.equals("..")) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public String toString() { return "Target[local]"; }
+    }
+
+    interface Mapping {
+        boolean matches(Mount mount, UUID id) throws IOException;
+    }
+
+    public static Target bindSystem() throws IOException {
+        return bind(Path.of("/"));
+    }
+
+    public static Target bind(Path mountPoint) throws IOException {
+        return local(mountPoint).bindTarget(LinuxDisk::mapped);
+    }
+
+    Target bindTarget(Mapping mapping) throws IOException {
+        try {
+            loader.get();
+            var selected = access.current();
+            if (selected == null) {
+                throw new IOException();
+            }
+            return snapshot(selected.key(), mapping, null).target();
+        } catch (AccessDeniedException | SecurityException denied) {
+            throw new AccessDeniedException("");
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            throw new IOException();
+        }
+    }
+
+    public static DiskSampler reopen(Target target) {
+        return local(Path.of(target.mountPoint())).openTarget(target, LinuxDisk::mapped);
+    }
+
+    DiskSampler openTarget(Target target, Mapping mapping) {
+        return DiskSampler.reopen(new DiskSampler.Source() {
+            public String identity() throws IOException {
+                return LinuxDisk.this.identity();
+            }
+
+            public DiskSampler.Value capacity(String identity) throws IOException {
+                return snapshot(identity, mapping, target).value();
+            }
+        });
+    }
+
+    private record Snapshot(Target target, DiskSampler.Value value) {}
+
     @Override
     public DiskSampler.Value capacity(String identity) throws IOException {
+        return snapshot(identity, null, null).value();
+    }
+
+    private Snapshot snapshot(String identity, Mapping mapping, Target expected) throws IOException {
         var selected = access.current();
         if (selected == null || !selected.key().equals(identity)) {
-            throw new IOException();
+            throw new DiskSampler.TargetChangedException();
         }
         try (var volume = LinuxVolume.open(loader.get(), path)) {
             verify(selected, volume.fd());
+            Target target = mapping == null ? null : resolve(selected, volume, mapping);
+            if (expected != null && !expected.equals(target)) {
+                throw new DiskSampler.TargetChangedException();
+            }
             var value = volume.read();
+            if (mapping != null && !target.equals(resolve(selected, volume, mapping))) {
+                throw new DiskSampler.TargetChangedException();
+            }
             verify(selected, volume.fd());
-            return value;
+            return new Snapshot(target, value);
         }
+    }
+
+    private Target resolve(Identity identity, LinuxVolume volume, Mapping mapping) throws IOException {
+        Mount mount = identity.mount();
+        UUID uuid = volume.fileSystemUuid();
+        if (!"ext4".equals(mount.type()) || !mapping.matches(mount, uuid)) {
+            throw new IOException();
+        }
+        String root = mount.root().replace("\\040", " ").replace("\\011", "\t")
+                .replace("\\012", "\n").replace("\\134", "\\");
+        return new Target(path, root, mount.type(), identity.inode(), uuid);
+    }
+
+    private static boolean mapped(Mount mount, UUID uuid) throws IOException {
+        if (!mount.source().matches("/dev/(?:mapper/)?[A-Za-z0-9_+.-]+")) {
+            return false;
+        }
+        long source = blockDevice(Path.of(mount.source()));
+        long alias = blockDevice(Path.of("/dev/disk/by-uuid", uuid.toString()));
+        // by-uuid 链接只有一个赢家，必须再核对 udev 为该链接保留的全部声明。
+        var claims = new ArrayList<String>();
+        Path directory = Path.of("/run/udev/links", "disk\\x2fby-uuid\\x2f" + uuid);
+        try (var entries = Files.newDirectoryStream(directory)) {
+            for (Path entry : entries) {
+                if (!claims.isEmpty()) {
+                    return false;
+                }
+                claims.add(entry.getFileName().toString());
+            }
+        } catch (java.nio.file.DirectoryIteratorException failed) {
+            throw failed.getCause();
+        }
+        return unique(mount.device(), source, alias, claims);
+    }
+
+    private static long blockDevice(Path path) throws IOException {
+        var attrs = Files.readAttributes(path, "unix:mode,rdev");
+        if (((int) attrs.get("mode") & 0170000) != 0060000) {
+            throw new IOException();
+        }
+        return (long) attrs.get("rdev");
+    }
+
+    static boolean unique(long device, long source, long alias, List<String> claims) {
+        long major = ((device >>> 8) & 0xfff) | ((device >>> 32) & 0xfffff000L);
+        long minor = (device & 0xff) | ((device >>> 12) & 0xffffff00L);
+        return device != 0 && device == source && device == alias && claims.size() == 1
+                && claims.getFirst().equals("b" + major + ":" + minor);
     }
 
     private void verify(Identity selected, int fd) throws IOException {
         if (!selected.matches(access.descriptor(fd)) || !selected.equals(access.current())) {
-            throw new IOException();
+            throw new DiskSampler.TargetChangedException();
         }
     }
 

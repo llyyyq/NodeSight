@@ -9,6 +9,8 @@ import io.github.llyyyq.nodesight.agent.core.DiskSampler;
 
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
+import java.util.Locale;
+import java.util.UUID;
 
 public final class WindowsDisk implements DiskSampler.Source {
     private interface Kernel extends StdCallLibrary {
@@ -17,64 +19,157 @@ public final class WindowsDisk implements DiskSampler.Source {
         int GetWindowsDirectoryW(char[] path, int size);
         int GetDriveTypeW(WString root);
         boolean GetVolumeNameForVolumeMountPointW(WString root, char[] name, int size);
+        boolean GetVolumeInformationW(WString root, char[] label, int labelLength, int[] serial,
+                                      int[] maxName, int[] flags, char[] type, int typeLength);
         int GetDiskSpaceInformationW(WString root, Memory info);
     }
 
-    private final String drive;
+    public record Target(String driveRoot, UUID volumeGuid, long serialNumber, String fileSystem) {
+        public Target {
+            if (driveRoot == null || !driveRoot.matches("[A-Za-z]:\\\\") || volumeGuid == null
+                    || volumeGuid.equals(new UUID(0, 0)) || serialNumber <= 0 || serialNumber > 0xffffffffL
+                    || fileSystem == null || !fileSystem.matches("[A-Za-z0-9._-]{1,32}")) {
+                throw new IllegalArgumentException();
+            }
+            driveRoot = driveRoot.toUpperCase(Locale.ROOT);
+            fileSystem = fileSystem.toUpperCase(Locale.ROOT);
+        }
 
-    private WindowsDisk(String drive) {
+        @Override
+        public String toString() { return "Target[local]"; }
+    }
+
+    interface Probe {
+        Target current(String root) throws IOException;
+        DiskSampler.Value capacity(UUID guid) throws IOException;
+    }
+
+    private final String drive;
+    private final Probe probe;
+    private final Target expected;
+
+    private WindowsDisk(String drive, Probe probe, Target expected) {
         this.drive = drive;
+        this.probe = probe;
+        this.expected = expected;
     }
 
     public static DiskSampler system() {
-        return new DiskSampler(new WindowsDisk(null));
+        return new DiskSampler(new WindowsDisk(null, LOCAL, null));
     }
 
     public static DiskSampler select(String driveRoot) {
-        return new DiskSampler(new WindowsDisk(java.util.Objects.requireNonNull(driveRoot)));
+        return new DiskSampler(new WindowsDisk(java.util.Objects.requireNonNull(driveRoot), LOCAL, null));
+    }
+
+    public static Target bindSystem() throws IOException {
+        return bind(null, LOCAL);
+    }
+
+    public static Target bind(String driveRoot) throws IOException {
+        if (driveRoot == null) {
+            throw new IOException();
+        }
+        return bind(driveRoot, LOCAL);
+    }
+
+    static Target bind(String root, Probe probe) throws IOException {
+        try {
+            var target = probe.current(root);
+            if (target == null || !target.equals(probe.current(root))) {
+                throw new IOException();
+            }
+            return target;
+        } catch (AccessDeniedException | SecurityException denied) {
+            throw new AccessDeniedException("");
+        } catch (IOException | RuntimeException | LinkageError unavailable) {
+            throw new IOException();
+        }
+    }
+
+    public static DiskSampler reopen(Target target) {
+        return reopen(target, LOCAL);
+    }
+
+    static DiskSampler reopen(Target target, Probe probe) {
+        return DiskSampler.reopen(new WindowsDisk(target.driveRoot(), probe, target));
     }
 
     @Override
     public String identity() throws IOException {
-        if (!Platform.isWindows()) {
-            throw new UnsupportedOperationException();
-        }
-        String root = drive;
-        if (root == null) {
-            char[] path = new char[261];
-            int length = Kernel.INSTANCE.GetWindowsDirectoryW(path, path.length);
-            if (length < 3 || length >= path.length) {
-                return null;
-            }
-            root = new String(path, 0, 3);
-        }
-        if (!root.matches("[A-Za-z]:\\\\")) {
-            return null;
-        }
-        var mount = new WString(root);
-        int type = Kernel.INSTANCE.GetDriveTypeW(mount);
-        if (type != 2 && type != 3) { // DRIVE_REMOVABLE / DRIVE_FIXED
-            return null;
-        }
-        char[] guid = new char[50];
-        if (!Kernel.INSTANCE.GetVolumeNameForVolumeMountPointW(mount, guid, guid.length)) {
-            throw failure(Native.getLastError());
-        }
-        return Native.toString(guid);
+        var target = probe.current(drive);
+        return target == null ? null : key(target);
+    }
+
+    private static String key(Target target) {
+        return target.driveRoot() + target.volumeGuid() + ":" + target.serialNumber() + ":" + target.fileSystem();
     }
 
     @Override
     public DiskSampler.Value capacity(String identity) throws IOException {
-        // 直接按卷 GUID 读取，避免盘符在调用期间被重新分配。
-        try (var info = new Memory(96)) {
-            info.clear();
-            int status = Kernel.INSTANCE.GetDiskSpaceInformationW(new WString(identity), info);
-            if (status != 0) {
-                throw failure(status);
-            }
-            return decode(info);
+        var target = probe.current(drive);
+        if (target == null || !identity.equals(key(target)) || expected != null && !expected.equals(target)) {
+            throw new DiskSampler.TargetChangedException();
         }
+        return probe.capacity(target.volumeGuid());
     }
+
+    private static final Probe LOCAL = new Probe() {
+        @Override
+        public Target current(String root) throws IOException {
+            if (!Platform.isWindows()) {
+                throw new UnsupportedOperationException();
+            }
+            if (root == null) {
+                char[] path = new char[261];
+                int length = Kernel.INSTANCE.GetWindowsDirectoryW(path, path.length);
+                if (length < 3 || length >= path.length) {
+                    return null;
+                }
+                root = new String(path, 0, 3);
+            }
+            if (!root.matches("[A-Za-z]:\\\\")) {
+                return null;
+            }
+            var mount = new WString(root);
+            int type = Kernel.INSTANCE.GetDriveTypeW(mount);
+            if (type != 2 && type != 3) {
+                return null;
+            }
+            char[] name = new char[50];
+            if (!Kernel.INSTANCE.GetVolumeNameForVolumeMountPointW(mount, name, name.length)) {
+                throw failure(Native.getLastError());
+            }
+            String guid = Native.toString(name);
+            if (!guid.startsWith("\\\\?\\Volume{") || !guid.endsWith("}\\") || guid.length() != 49) {
+                return null;
+            }
+            int[] serial = new int[1];
+            char[] fs = new char[64];
+            if (!Kernel.INSTANCE.GetVolumeInformationW(new WString(guid), null, 0, serial, null, null, fs, fs.length)) {
+                throw failure(Native.getLastError());
+            }
+            try {
+                return new Target(root, UUID.fromString(guid.substring(11, 47)),
+                        Integer.toUnsignedLong(serial[0]), Native.toString(fs));
+            } catch (IllegalArgumentException invalid) {
+                return null;
+            }
+        }
+
+        @Override
+        public DiskSampler.Value capacity(UUID id) throws IOException {
+            try (var info = new Memory(96)) {
+                info.clear();
+                var guid = new WString("\\\\?\\Volume{" + id + "}\\");
+                int status = Kernel.INSTANCE.GetDiskSpaceInformationW(guid, info);
+                if (status != 0) {
+                    throw failure(status);
+                }
+                return decode(info);
+            }
+        }
+    };
 
     private static IOException failure(int code) {
         return code == 5 || code == 0x80070005 ? new AccessDeniedException("") : new IOException();

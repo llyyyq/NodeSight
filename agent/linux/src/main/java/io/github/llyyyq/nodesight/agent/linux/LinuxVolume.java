@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 /** 仅用于 Linux x86-64 glibc LP64。描述符由单次采样的 try-with-resources 独占。 */
@@ -22,6 +23,7 @@ record LinuxVolume(LibC libc, int fd) implements AutoCloseable {
     interface LibC extends Library {
         String gnu_get_libc_version();
         long syscall(long number, long base, byte[] path, Memory how, long size);
+        int ioctl(int fd, long request, Memory data);
         int fstatvfs(int fd, Memory data);
         int close(int fd);
     }
@@ -65,6 +67,25 @@ record LinuxVolume(LibC libc, int fd) implements AutoCloseable {
         }
     }
 
+    UUID fileSystemUuid() throws IOException {
+        // Linux fs.h: FS_IOC_GETFSUUID = _IOR(0x15, 0, struct fsuuid2)，长度字节后跟原始 UUID。
+        try (var data = new Memory(17)) {
+            data.clear();
+            if (libc.ioctl(fd, 0x80111500L, data) != 0) {
+                throw failure(Native.getLastError());
+            }
+            if (data.getByte(0) != 16) {
+                throw new IOException();
+            }
+            var bytes = data.getByteBuffer(1, 16).order(ByteOrder.BIG_ENDIAN);
+            var id = new UUID(bytes.getLong(), bytes.getLong());
+            if (id.equals(new UUID(0, 0))) {
+                throw new IOException();
+            }
+            return id;
+        }
+    }
+
     DiskSampler.Value read() throws IOException {
         // glibc bits/statvfs.h：LP64 下 11 个 8 字节字段，尾部 24 字节。
         try (var data = new Memory(112)) {
@@ -98,7 +119,7 @@ record LinuxVolume(LibC libc, int fd) implements AutoCloseable {
     private static IOException failure(int errno) {
         return switch (errno) {
             case 1, 13 -> new AccessDeniedException("");
-            case 38, 95 -> throw new UnsupportedOperationException();
+            case 25, 38, 95 -> throw new UnsupportedOperationException();
             default -> new IOException();
         };
     }

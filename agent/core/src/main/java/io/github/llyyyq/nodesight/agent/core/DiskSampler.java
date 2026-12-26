@@ -9,6 +9,9 @@ public final class DiskSampler {
         Value capacity(String identity) throws IOException;
     }
 
+    /** 来源在读取期间已明确观察到实例改变，区别于暂时无法读取。 */
+    public static final class TargetChangedException extends IOException {}
+
     public sealed interface Sample permits Value, Missing {}
 
     public record Value(long totalBytes, long availableBytes) implements Sample {
@@ -24,12 +27,26 @@ public final class DiskSampler {
     }
 
     private final Source source;
-    private final String selected;
-    private final Missing selectionFailure;
+    private String selected;
+    private Missing selectionFailure;
+    private final boolean reopening;
 
     /** 只在启用时选择一次。首次身份不明时不能在后续轮次自动认领其他卷。 */
     public DiskSampler(Source source) {
+        this(source, false);
+    }
+
+    /** 已绑定来源必须在 capacity 中验证持久身份。首次完整验证成功后才锁定本次实例。 */
+    public static DiskSampler reopen(Source verified) {
+        return new DiskSampler(verified, true);
+    }
+
+    private DiskSampler(Source source, boolean reopening) {
         this.source = source;
+        this.reopening = reopening;
+        if (reopening) {
+            return;
+        }
         String id = null;
         Missing failure = Missing.UNKNOWN_TARGET;
         try {
@@ -38,27 +55,44 @@ public final class DiskSampler {
             failure = reason(error);
         }
         selected = id;
-        selectionFailure = failure;
+        selectionFailure = id == null || id.isBlank() ? failure : null;
     }
 
-    public Sample sample() {
-        if (selected == null || selected.isBlank()) {
+    public synchronized Sample sample() {
+        if (selectionFailure != null) {
             return selectionFailure;
         }
         try {
-            if (!selected.equals(source.identity())) {
-                return Missing.TARGET_CHANGED;
+            String current = source.identity();
+            if (current == null || current.isBlank()) {
+                return selected == null ? Missing.UNKNOWN_TARGET : Missing.TARGET_CHANGED;
             }
-            Value value = source.capacity(selected);
-            if (!selected.equals(source.identity())) {
-                return Missing.TARGET_CHANGED;
+            if (selected != null && !selected.equals(current)) {
+                return changed();
             }
-            return value == null ? Missing.READ_FAILED : value;
+            Value value = source.capacity(current);
+            if (!current.equals(source.identity())) {
+                return changed();
+            }
+            if (value == null) {
+                return Missing.READ_FAILED;
+            }
+            selected = current;
+            return value;
+        } catch (TargetChangedException changed) {
+            return changed();
         } catch (IOException | SecurityException | UnsupportedOperationException | LinkageError error) {
             return reason(error);
         } catch (IllegalArgumentException | ArithmeticException invalid) {
             return Missing.INVALID_DATA;
         }
+    }
+
+    private Missing changed() {
+        if (reopening && selected != null) {
+            selectionFailure = Missing.TARGET_CHANGED;
+        }
+        return Missing.TARGET_CHANGED;
     }
 
     private static Missing reason(Throwable error) {

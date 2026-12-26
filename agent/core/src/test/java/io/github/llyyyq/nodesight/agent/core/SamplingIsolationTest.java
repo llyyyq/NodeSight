@@ -353,4 +353,29 @@ class SamplingIsolationTest {
         assertThrows(java.io.IOException.class, () -> inbox.drain(c));
     }
 
+
+    @Test
+    void d02RejectedSubmissionReleasesOnlyItsOwnSlot() {
+        var rejected = new java.util.concurrent.RejectedExecutionException();
+        var attempts = new AtomicLong();
+        var lane = new SamplingLane(new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, 0)),
+                new MemorySampler(() -> fail()), task -> {
+                    if (attempts.incrementAndGet() == 1) {
+                        throw rejected;
+                    }
+                    work.add(task);
+                });
+        assertSame(rejected, assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                () -> lane.start(0, clock::get, true, false)));
+        assertFalse(lane.busy());
+        var accepted = lane.start(0, clock::get, true, false);
+        assertNotNull(accepted);
+        assertNull(lane.start(0, clock::get, true, false));
+        assertEquals(1, work.size());
+        work.remove().run();
+        assertEquals(CpuSampler.Missing.BASELINE, accepted.result.cpu());
+        assertFalse(lane.busy());
+        assertEquals(1, reads);
+    }
+
 }
