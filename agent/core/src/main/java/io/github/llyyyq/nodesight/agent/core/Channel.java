@@ -22,6 +22,8 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySam
 
     void run() throws InterruptedException, IOException {
         var enabled = binding.capabilities();
+        Protocol.require(sampler != null);
+        Protocol.require(!enabled.contains("memory") || memory != null);
         Protocol.require(!enabled.contains("disk") || disk != null);
         Protocol.require(!enabled.contains("tcp") || tcp != null);
         Protocol.require(!enabled.contains("network") || network != null);
