@@ -13,6 +13,8 @@ import java.nio.file.SecureDirectoryStream;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 
 import static io.github.llyyyq.nodesight.agent.core.NetworkSampler.*;
@@ -54,6 +56,37 @@ public final class LinuxNetwork {
 
     private static boolean validName(String name) {
         return name != null && name.matches("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}") && !name.equals("lo");
+    }
+
+    interface Resolver {
+        Target bind(String name) throws IOException;
+    }
+
+    public static Map<String, Target> candidates() throws IOException {
+        if (!"Linux".equals(System.getProperty("os.name"))) {
+            throw new IOException();
+        }
+        return candidates(Path.of("/sys/class/net"), LinuxNetwork::bind);
+    }
+
+    static Map<String, Target> candidates(Path root, Resolver resolver) throws IOException {
+        var choices = new HashMap<String, Target>();
+        try (var entries = Files.newDirectoryStream(root)) {
+            for (var entry : entries) {
+                String name = entry.getFileName().toString();
+                if (!validName(name)) {
+                    continue;
+                }
+                try {
+                    choices.put(name, resolver.bind(name));
+                } catch (IOException unavailable) {
+                    // 枚举期间消失或无法验证的接口不可选。
+                }
+            }
+            return Map.copyOf(choices);
+        } catch (IOException | RuntimeException failure) {
+            throw new IOException();
+        }
     }
 
     public static Target bind(String name) throws IOException {

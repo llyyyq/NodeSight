@@ -2,11 +2,16 @@ package io.github.llyyyq.nodesight.agent.linux;
 
 import io.github.llyyyq.nodesight.agent.core.NetworkSampler;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 import static io.github.llyyyq.nodesight.agent.core.NetworkSampler.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -15,6 +20,7 @@ class LinuxNetworkTargetTest implements LinuxNetwork.Card {
     private final Map<String, String> files = new HashMap<>(Map.of("type", "1", "ifindex", "1",
             "addr_assign_type", "0", "address", "00:11:22:33:44:55", "flags", "0x1", "operstate", "up",
             "rx_bytes", "8", "tx_bytes", "9"));
+    private final Set<String> fields = new HashSet<>();
     private int key = 1;
     private boolean swap;
     private boolean denied;
@@ -27,6 +33,7 @@ class LinuxNetworkTargetTest implements LinuxNetwork.Card {
     }
 
     public String read(String field) throws IOException {
+        fields.add(field);
         if (swap && field.equals("tx_bytes")) {
             files.put("address", "00:11:22:33:44:66");
         }
@@ -105,5 +112,29 @@ class LinuxNetworkTargetTest implements LinuxNetwork.Card {
         both(sampler, Missing.READ_FAILED);
         files.put("address", "00:11:22:33:44:55");
         both(sampler, Missing.BASELINE);
+    }
+
+    @Test
+    void d01SnapshotOnlyProbesLegalNamesAndVerifiedIdentities(@TempDir Path root) throws Exception {
+        for (var name : Set.of("eth0", "bad name", "lo", "x".repeat(16), "vlan.3", "random", "loop", "gone")) {
+            Files.createDirectory(root.resolve(name));
+        }
+        var probes = new HashSet<String>();
+        var snapshot = LinuxNetwork.candidates(root, name -> {
+            assertTrue(probes.add(name));
+            files.put("flags", name.equals("loop") ? "0x8" : "0x1");
+            files.put("addr_assign_type", name.equals("random") ? "1" : "0");
+            denied = name.equals("gone");
+            return LinuxNetwork.bind(name, this);
+        });
+        assertEquals(Set.of("eth0", "vlan.3", "random", "loop", "gone"), probes);
+        assertEquals(Set.of("ifindex", "flags", "type", "addr_assign_type", "address"), fields);
+        assertEquals(Set.of("eth0", "vlan.3"), snapshot.keySet());
+        assertEquals(new LinuxNetwork.Target("eth0", 1, "00:11:22:33:44:55"), snapshot.get("eth0"));
+        assertThrows(UnsupportedOperationException.class, snapshot::clear);
+        assertTrue(LinuxNetwork.candidates(root, name -> { throw new IOException("private"); }).isEmpty());
+        var error = assertThrows(IOException.class, () -> LinuxNetwork.candidates(root.resolve("private"), name -> bind()));
+        assertNull(error.getMessage());
+        assertNull(error.getCause());
     }
 }

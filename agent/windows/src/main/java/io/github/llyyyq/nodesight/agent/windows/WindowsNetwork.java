@@ -11,6 +11,9 @@ import io.github.llyyyq.nodesight.agent.core.NetworkSampler;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.ToIntFunction;
 
@@ -32,11 +35,14 @@ public final class WindowsNetwork {
 
     private WindowsNetwork() {}
 
-    private interface IpHelper extends StdCallLibrary {
-        IpHelper INSTANCE = Native.load("iphlpapi", IpHelper.class);
-        int GetIfEntry2(Memory row);
+    interface TableApi {
         int GetIfTable2(PointerByReference table);
         void FreeMibTable(Pointer table);
+    }
+
+    private interface IpHelper extends StdCallLibrary, TableApi {
+        IpHelper INSTANCE = Native.load("iphlpapi", IpHelper.class);
+        int GetIfEntry2(Memory row);
     }
 
     private record Local(int index, long luid, long guidLow, long guidHigh) implements Identity {
@@ -57,24 +63,91 @@ public final class WindowsNetwork {
         public String toString() { return "Target[private]"; }
     }
 
-    public static Target bind(String name) throws IOException {
-        if (!Platform.isWindows() || name == null || name.isBlank()) {
-            throw new IOException();
-        }
+    private interface TableQuery<T> {
+        T read(Pointer table) throws IOException;
+    }
+
+    private static TableApi systemTable() throws IOException {
         try {
-            var out = new PointerByReference();
-            if (IpHelper.INSTANCE.GetIfTable2(out) != 0 || out.getValue() == null) {
-                throw new IOException();
-            }
-            Pointer table = out.getValue();
-            try {
-                return bind(name, table);
-            } finally {
-                IpHelper.INSTANCE.FreeMibTable(table);
+            if (Platform.isWindows()) {
+                return IpHelper.INSTANCE;
             }
         } catch (RuntimeException | LinkageError failure) {
             throw new IOException();
         }
+        throw new IOException();
+    }
+
+    private static <T> T withTable(TableApi api, TableQuery<T> query) throws IOException {
+        try {
+            var out = new PointerByReference();
+            if (api.GetIfTable2(out) != 0 || out.getValue() == null) {
+                throw new IOException();
+            }
+            Pointer table = out.getValue();
+            try {
+                return query.read(table);
+            } finally {
+                api.FreeMibTable(table);
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            throw new IOException();
+        }
+    }
+
+    public static Target bind(String name) throws IOException {
+        if (name == null || name.isBlank()) {
+            throw new IOException();
+        }
+        return withTable(systemTable(), table -> bind(name, table));
+    }
+
+    public static Map<String, Target> candidates() throws IOException {
+        return candidates(systemTable());
+    }
+
+    static Map<String, Target> candidates(TableApi api) throws IOException {
+        return withTable(api, table -> {
+            int count = table.getInt(0);
+            if (count < 0 || count > 65536) {
+                throw new IOException();
+            }
+            var seen = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            var choices = new TreeMap<String, Target>(String.CASE_INSENSITIVE_ORDER);
+            for (int i = 0; i < count; i++) {
+                Pointer row = table.share(8L + (long) i * ROW_SIZE);
+                String name = alias(row);
+                // bind 按全表判重，即使另一行被过滤也不能选中同名接口。
+                if (!seen.add(name)) {
+                    choices.remove(name);
+                } else if (displayable(name) && !excluded(row) && row.getInt(INDEX) > 0) {
+                    try {
+                        choices.put(name, target(row));
+                    } catch (IllegalArgumentException invalid) {
+                        // 身份不可靠，跳过本行。
+                    }
+                }
+            }
+            return Map.copyOf(choices);
+        });
+    }
+
+    private static boolean displayable(String name) {
+        return !name.isBlank() && name.codePoints().noneMatch(ch -> switch (Character.getType(ch)) {
+            case Character.CONTROL, Character.FORMAT, Character.LINE_SEPARATOR, Character.PARAGRAPH_SEPARATOR -> true;
+            default -> ch == 0xfffd;
+        });
+    }
+
+    private static String alias(Pointer row) throws IOException {
+        int bytes = 0;
+        while (bytes < 514 && row.getShort(ALIAS + bytes) != 0) {
+            bytes += 2;
+        }
+        if (bytes == 514) {
+            throw new IOException();
+        }
+        return new String(row.getByteArray(ALIAS, bytes), StandardCharsets.UTF_16LE);
     }
 
     static Target bind(String name, Pointer table) throws IOException {
@@ -86,14 +159,7 @@ public final class WindowsNetwork {
         for (int i = 0; i < count; i++) {
             // MIB_IF_TABLE2 的首行按 8 字节对齐，Alias 固定为 257 个 WCHAR。
             Pointer row = table.share(8L + (long) i * ROW_SIZE);
-            int bytes = 0;
-            while (bytes < 514 && row.getShort(ALIAS + bytes) != 0) {
-                bytes += 2;
-            }
-            if (bytes == 514) {
-                throw new IOException();
-            }
-            if (!name.equalsIgnoreCase(new String(row.getByteArray(ALIAS, bytes), StandardCharsets.UTF_16LE))) {
+            if (!name.equalsIgnoreCase(alias(row))) {
                 continue;
             }
             if (selected != null || excluded(row) || row.getInt(INDEX) <= 0) {
