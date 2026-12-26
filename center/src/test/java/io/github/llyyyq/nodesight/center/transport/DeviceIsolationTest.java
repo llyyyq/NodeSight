@@ -1,0 +1,189 @@
+package io.github.llyyyq.nodesight.center.transport;
+
+import io.github.llyyyq.nodesight.center.ConsoleProbe;
+import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
+import io.github.llyyyq.nodesight.center.transport.DeviceAccessIntegrationTest.Connection;
+import io.github.llyyyq.nodesight.center.transport.DeviceAccessIntegrationTest.Network;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.Locale;
+import java.util.concurrent.Executors;
+
+import static io.github.llyyyq.nodesight.center.device.HeartbeatStatus.ONLINE;
+import static io.github.llyyyq.nodesight.center.transport.DeviceAccessIntegrationTest.metric;
+import static java.util.concurrent.TimeUnit.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class DeviceIsolationTest {
+    private static final long LIMIT = SECONDS.toNanos(5);
+
+    @Test
+    @Timeout(110)
+    @EnabledIfSystemProperty(named = "nodesight.d06", matches = "true")
+    void d06DuplicateFloodKeepsBothDevicesOnlineAndEveryNormalPointVisible(@TempDir Path dir) throws Exception {
+        var tls = TestCertificate.create(dir);
+        try (var registry = DeviceRegistry.open(dir.resolve("center.db"));
+             var client = tls.client();
+             var server = DeviceServer.start(registry, tls.keyStore(), tls.password(), 0)) {
+            var network = new Network(client, server.port());
+            try (var a = network.connect(network.bind(registry.issue("same").code()));
+                 var b = network.connect(network.bind(registry.issue("same").code()))) {
+                assertNotEquals(a.deviceId(), b.deviceId());
+                assertNotEquals(a.sessionId(), b.sessionId());
+                assertEquals(1, a.heartbeat("ACTIVE"));
+                assertEquals(1, b.heartbeat("ACTIVE"));
+                SECONDS.sleep(5);
+                var seed = metric(a).put("sampledAt", Instant.now().toString()).toString();
+                send(a, seed, 1, "ACCEPTED");
+                var original = registry.history(a.deviceId(), 15);
+                assertEquals(1, original.size());
+                assertTrue(registry.history(b.deviceId(), 15).isEmpty());
+
+                var repeats = new long[120];
+                var normal = new long[12];
+                var latency = new long[12];
+                var workers = Executors.newFixedThreadPool(2);
+                long start = System.nanoTime() + MILLISECONDS.toNanos(250);
+                Counts acksA;
+                Counts acksB;
+                try {
+                    var flood = workers.submit(() -> run(registry, a, start, seed, repeats, null));
+                    var steady = workers.submit(() -> run(registry, b, start, null, normal, latency));
+                    acksA = flood.get(68, SECONDS);
+                    acksB = steady.get(6, SECONDS);
+                } finally {
+                    workers.shutdownNow();
+                    assertTrue(workers.awaitTermination(6, SECONDS));
+                }
+                long elapsed = System.nanoTime() - start;
+                assertTrue(elapsed >= SECONDS.toNanos(60));
+                checkOnline(registry);
+                assertEquals(original, registry.history(a.deviceId(), 15));
+                assertEquals(original.getFirst().receivedAt(), registry.cpu(a.deviceId()).receivedAt());
+                assertEquals("STALE", registry.cpu(a.deviceId()).status());
+                var history = registry.history(b.deviceId(), 15);
+                int lost = normal.length - history.size();
+                assertEquals(0, lost);
+                for (int i = 0; i < normal.length; i++) {
+                    assertTrue(repeats[0] < normal[i] && normal[i] < repeats[119]);
+                    assertEquals(i + 1, history.get(i).sequence());
+                    assertEquals(b.sessionId().toString(), history.get(i).sessionId());
+                    assertEquals(i + 1.0, history.get(i).cpuPercent());
+                }
+                assertEquals(0, registry.cpu(a.deviceId()).dropped());
+                assertEquals(0, registry.cpu(b.deviceId()).dropped());
+                System.out.printf(Locale.ROOT,
+                        "D06 window=%.3fs A=1+%d duplicateACK B=%d acceptedACK heartbeats=%d+%d lost=%d "
+                                + "AperiodMs=%s BperiodMs=%s visibilityUs=%s worstUs=%d%n",
+                        elapsed / 1e9, acksA.metrics(), acksB.metrics(), 1 + acksA.beats(), 1 + acksB.beats(),
+                        lost, range(repeats), range(normal),
+                        Arrays.toString(Arrays.stream(latency).map(n -> (n + 999) / 1000).toArray()),
+                        (Arrays.stream(latency).max().orElseThrow() + 999) / 1000);
+            }
+        }
+    }
+
+    private record Counts(int metrics, int beats) {}
+
+    // 两个工作线程共享起点，按绝对时隙投递。迟到超过半个短周期判失败，不能靠挤在窗口尾补发达标。
+    private static Counts run(DeviceRegistry registry, Connection c, long start, String seed,
+                            long[] times, long[] latency) throws Exception {
+        int sent = 0;
+        int beats = 0;
+        for (int tick = 0; tick < 120; tick++) {
+            long target = start + MILLISECONDS.toNanos(500L * tick);
+            waitUntil(target);
+            if (tick % 20 == 10) {
+                assertEquals(1, c.heartbeat("ACTIVE"));
+                beats++;
+            }
+            if (seed != null) {
+                times[sent++] = send(c, seed, 1, "DUPLICATE");
+                checkOnline(registry);
+            } else if (tick % 10 == 8) {
+                int seq = sent + 1;
+                var point = metric(c).put("sampledAt", Instant.now().toString()).put("sequence", seq);
+                point.withObject("/metrics").put("cpuPercent", seq);
+                times[sent] = send(c, point.toString(), seq, "ACCEPTED");
+                // 从客户端发送前到 ACK 后两条终端命令均返回，覆盖中心接收至可查的全部耗时。
+                var output = ConsoleProbe.query(registry, c.deviceId());
+                latency[sent] = System.nanoTime() - times[sent];
+                checkVisible(output, c.deviceId(), c.sessionId().toString(), seq, latency[sent]);
+                sent++;
+            } else {
+                continue;
+            }
+            assertTrue(times[sent - 1] - target < MILLISECONDS.toNanos(250), "missed slot " + tick);
+        }
+        waitUntil(start + SECONDS.toNanos(60));
+        assertEquals(times.length, sent);
+        assertEquals(6, beats);
+        return new Counts(sent, beats);
+    }
+
+    private static void waitUntil(long deadline) throws InterruptedException {
+        long remaining;
+        while ((remaining = deadline - System.nanoTime()) > 0) {
+            NANOSECONDS.sleep(remaining);
+        }
+    }
+
+    private static long send(Connection c, String frame, int seq, String expected) throws Exception {
+        long before = System.nanoTime();
+        c.peer().send(frame);
+        var ack = c.peer().read();
+        assertEquals("metricAck", ack.path("type").asText());
+        assertEquals(c.sessionId().toString(), ack.path("sessionId").asText());
+        assertTrue(ack.path("sequence").isIntegralNumber());
+        assertEquals(seq, ack.path("sequence").asLong());
+        assertEquals(expected, ack.path("status").asText());
+        return before;
+    }
+
+    private static void checkOnline(DeviceRegistry registry) {
+        var devices = registry.devices();
+        assertEquals(2, devices.size());
+        for (var device : devices) {
+            assertEquals("same", device.alias());
+            assertEquals(ONLINE, device.heartbeatStatus());
+        }
+    }
+
+    private static void checkVisible(String output, String id, String session, int seq, long elapsed) {
+        assertTrue(elapsed >= 0 && elapsed <= LIMIT, "late point " + seq);
+        String value = " cpuPercent=" + (double) seq + " ";
+        assertTrue(output.lines().anyMatch(line -> line.startsWith("deviceId=" + id + " ")
+                && line.contains(" heartbeatStatus=ONLINE ") && line.contains(value)
+                && line.contains(" metricStatus=FRESH ")), "missing live value " + seq);
+        assertTrue(output.lines().anyMatch(line -> line.startsWith("sessionId=" + session + " sequence=" + seq + " ")
+                && line.contains(value)), "missing history point " + seq);
+    }
+
+    private static String range(long[] times) {
+        long min = Long.MAX_VALUE;
+        long max = 0;
+        for (int i = 1; i < times.length; i++) {
+            long interval = times[i] - times[i - 1];
+            min = Math.min(min, interval);
+            max = Math.max(max, interval);
+        }
+        return String.format(Locale.ROOT, "%.3f..%.3f", min / 1e6, max / 1e6);
+    }
+
+    @Test
+    void d06VisibilityRequiresBothQueriesForTheRightDeviceWithinFiveSeconds() {
+        var live = "deviceId=b heartbeatStatus=ONLINE cpuPercent=1.0 metricStatus=FRESH droppedSamples=0\n";
+        var point = "sessionId=s sequence=1 cpuPercent=1.0 missing=-";
+        checkVisible(live + point, "b", "s", 1, LIMIT);
+        assertThrows(AssertionError.class, () -> checkVisible(live + point, "b", "s", 1, LIMIT + 1));
+        assertThrows(AssertionError.class, () -> checkVisible(live, "b", "s", 1, 0));
+        assertThrows(AssertionError.class, () -> checkVisible(live + point, "a", "s", 1, 0));
+        assertThrows(AssertionError.class, () -> checkVisible(live + point, "b", "old", 1, 0));
+    }
+}

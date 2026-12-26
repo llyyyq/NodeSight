@@ -408,7 +408,7 @@ class DeviceAccessIntegrationTest {
         }
     }
 
-    private static ObjectNode metric(Connection c) throws Exception {
+    static ObjectNode metric(Connection c) throws Exception {
         return metric(c, "metric-v2.json");
     }
 
@@ -492,7 +492,7 @@ class DeviceAccessIntegrationTest {
         return DeviceServer.start(registry, certificate.keyStore(), certificate.password(), 0);
     }
 
-    private record Network(HttpClient client, int port) {
+    record Network(HttpClient client, int port) {
         HttpRequest bindRequest(String code) {
             return HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/api/v1/devices/bind"))
                     .timeout(Duration.ofSeconds(5))
@@ -535,7 +535,12 @@ class DeviceAccessIntegrationTest {
         }
     }
 
-    private record Connection(WebSocketPeer peer, String deviceId, UUID sessionId) {
+    record Connection(WebSocketPeer peer, String deviceId, UUID sessionId) implements AutoCloseable {
+        @Override
+        public void close() {
+            peer.socket.abort();
+        }
+
         void state(String expected, long epoch) throws Exception {
             var push = peer.read();
             assertEquals("deviceState", push.path("type").asText());
