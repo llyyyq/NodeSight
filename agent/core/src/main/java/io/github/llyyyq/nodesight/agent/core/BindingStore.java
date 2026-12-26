@@ -61,23 +61,28 @@ public final class BindingStore<D extends Record, N extends Record> {
 
     public void save(Path dir, Binding binding, D diskTarget, N networkTarget) throws IOException {
         try {
-            ObjectNode node = JSON.valueToTree(binding);
-            if (diskTarget != null || networkTarget != null) {
-                var targets = node.putObject("targets");
-                targets.put("platform", platform);
-                if (diskTarget != null) {
-                    targets.set("disk", JSON.valueToTree(diskTarget));
-                }
-                if (networkTarget != null) {
-                    targets.set("network", JSON.valueToTree(networkTarget));
-                }
-            }
-            byte[] bytes = JSON.writeValueAsBytes(node);
-            require(new Saved<>(binding, diskTarget, networkTarget).equals(decode(bytes)));
-            Binding.publish(dir, bytes);
+            Binding.publish(dir, encode(binding, diskTarget, networkTarget));
         } catch (IOException | RuntimeException failure) {
             throw new IOException("Cannot save local binding");
         }
+    }
+
+    byte[] encode(Binding binding, D diskTarget, N networkTarget) throws IOException {
+        ObjectNode node = JSON.valueToTree(binding);
+        if (diskTarget != null || networkTarget != null) {
+            var targets = node.putObject("targets");
+            targets.put("platform", platform);
+            if (diskTarget != null) {
+                targets.set("disk", JSON.valueToTree(diskTarget));
+            }
+            if (networkTarget != null) {
+                targets.set("network", JSON.valueToTree(networkTarget));
+            }
+        }
+        byte[] bytes = JSON.writeValueAsBytes(node);
+        require(bytes.length <= Binding.MAX_BYTES);
+        require(new Saved<>(binding, diskTarget, networkTarget).equals(decode(bytes)));
+        return bytes;
     }
 
     private Saved<D, N> decode(byte[] bytes) throws IOException {

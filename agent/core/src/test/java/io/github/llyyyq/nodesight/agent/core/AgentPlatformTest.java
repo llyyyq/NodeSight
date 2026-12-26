@@ -14,14 +14,21 @@ class AgentPlatformTest {
 
     static final BindingStore<Target, Target> STORE = new BindingStore<>("linux",
             f -> new Target(f.text("key")), f -> new Target(f.text("key")));
-    int volumes, cards;
+    int volumes, cards, systemSelections, listings, cardChecks;
+    final java.util.ArrayList<String> explicitSelections = new java.util.ArrayList<>();
     Target volume = new Target("private-volume");
     Target card = new Target("private-adapter");
     Map<String, Target> candidates = Map.of("beta", new Target("other"), "alpha", card);
 
     final AgentPlatform.Disk<Target> disk = new AgentPlatform.Disk<>() {
-        public Target bindSystem() { return volume; }
-        public Target bind(String input) { return volume; }
+        public Target bindSystem() {
+            systemSelections++;
+            return volume;
+        }
+        public Target bind(String input) {
+            explicitSelections.add(input);
+            return volume;
+        }
         public String displayName(Target target) { return target.key(); }
         public DiskSampler reopen(Target target) {
             assertEquals(volume, target);
@@ -33,8 +40,14 @@ class AgentPlatformTest {
         }
     };
     final AgentPlatform.Network<Target> network = new AgentPlatform.Network<>() {
-        public Map<String, Target> candidates() { return candidates; }
-        public Target bind(String name) { return candidates.get(name); }
+        public Map<String, Target> candidates() {
+            listings++;
+            return candidates;
+        }
+        public Target bind(String name) {
+            cardChecks++;
+            return candidates.get(name);
+        }
         public NetworkSampler reopen(Target target) {
             assertEquals(card, target);
             cards++;
