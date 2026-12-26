@@ -1,6 +1,6 @@
 # NodeSight Center
 
-中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定和 WSS 心跳。所有者通过启动进程的本机终端管理设备。
+中心提供版本自检和本机设备接入服务。运行 `--version` 打印版本后退出。运行 `serve` 在一个 TLS 端口上处理 HTTPS 绑定、WSS 心跳和整机 CPU 指标。所有者通过启动进程的本机终端管理设备、查询当前值和历史。
 
 ## 构建与运行
 
@@ -49,7 +49,7 @@ $keys = Join-Path $homeDir 'center.p12'
 
 - 在终端提示时输入密码。无交互终端时，可由启动方通过进程环境变量 `NODESIGHT_TLS_PASSWORD` 提供。不要在命令行里写密码。控制好该进程的标准输入与输出，能写入标准输入的程序也能执行管理命令。
 - 看到 `https://127.0.0.1:8443` 即表示服务就绪。省略端口时使用 8443，填 `0` 自动选空闲端口。当前运行错误以 1 退出，参数错误以 2 退出。数据目录内的 `nodesight.db` 保存设备和授权，每个目录只允许一个中心运行。保留 `nodesight.lock`，文件存在本身不代表进程仍在运行。
-- 这是[设备接口](../contracts/README.md#设备接入-v1)，目前没有网页。自建客户端须单独信任对应的公开证书并校验主机名。不要分发私钥、全局信任测试证书或跳过验证。下方自动化联调会自己生成测试证书并启动服务，无需手工启动。
+- 这是[设备接口](../contracts/README.md#设备接入-v1)，目前没有网页。另开终端，按[采集端说明](../agent/README.md)导出公开证书、绑定并启动采集端。自建客户端须单独信任对应的公开证书并校验主机名。不要分发私钥、全局信任测试证书或跳过验证。下方自动化联调会自己生成测试证书并启动服务，无需手工启动。
 
 ### 本机管理命令
 
@@ -59,11 +59,30 @@ $keys = Join-Path $homeDir 'center.p12'
 |---|---|
 | `issue <别名>` | 返回绑定编号、一次性绑定码和到期时间。只向目标设备提供绑定码，10 分钟内有效。 |
 | `cancel <绑定编号>` | 取消未使用的绑定码。这里使用 `id`，不要粘贴 `code`。 |
-| `list` | 按 `deviceId` 区分同名设备，查看平台、能力、首次接入时间、权限和最后心跳。 |
+| `list` | 按 `deviceId` 区分同名设备，查看平台、能力、首次接入时间、权限、最后心跳及 [CPU 状态](#查看-cpu-指标)。 |
+| `history <deviceId> [minutes]` | 按中心接收时间顺序列出指定设备的样本。默认最近 15 分钟，允许 1–1440 分钟。 |
 | `rename <deviceId> <新别名>` | 修改绑定后的显示名称。 |
 | `pause <deviceId>`、`resume <deviceId>` | 暂停或恢复。暂停期间仍可收到心跳，查看时先看权限 `state`。 |
 | `revoke <deviceId>` | 关闭连接，清除心跳恢复记录，永久作废旧凭证。重新接入须签发新码。 |
 | `quit` | 正常停机。输入流结束也会停机。 |
+
+### 升级到指标 v2
+
+先停止旧采集端，再在中心终端输入 `quit`。保留原数据目录，停机时备份。用新版中心启动后，再用配套的[采集端](../agent/README.md#启动与停止)连接。绑定地址和已有设备凭据保持不变，版本要求见[兼容性检查](../contracts/README.md#兼容性检查)。
+
+中心启动时为缺少授权编号的历史表增加 `epoch` 列，旧点按原会话的编号 1 保留，去重键不变。旧版没有记录的暂停边界无法追溯。升级后产生的样本会保留授权编号，重启后仍可识别短暂停留下的断点。
+
+### 查看 CPU 指标
+
+在[采集端](../agent/README.md)执行 `run` 后，在中心输入 `list`。先看 `state` 和 `heartbeatStatus`，再看 `metricStatus`。即使设备已经 `ONLINE`，建立采样基准期间也可能还没有 CPU 值。
+
+| 输出 | 怎样理解 |
+|---|---|
+| `cpuPercent`、`lastMetricAt` | 当前会话最近有效的百分比和中心接收时间。`0.0` 是实际数值，`-` 表示无值。 |
+| `metricStatus` | 当前会话尚无有效值为 `MISSING`。设备在线、允许采集且数值来自当前授权时，恰满 15 秒仍为 `FRESH`，超过 15 秒为 `STALE`。暂停或心跳超时后仍有旧值时显示 `STALE`。恢复采集后，暂停前的值仍为 `STALE`，直到收到新有效值。 |
+| `droppedSamples` | 本次中心运行期间，该设备因[指标队列已满](../contracts/README.md#指标确认)被中心拒收的累计点数。 |
+
+把 `list` 中的设备编号替换到 `history <deviceId> 15`。首行 `samples` 计入缺失点。每行给出会话、序号、采集与接收时间、CPU 或缺失原因。两端时差超过 10 秒时标为 `skew=true`。当前点缺失时标为 `gap=true`。查询结果中有前一点时，前一点缺失、会话或授权编号变化、接收间隔超过 10 秒也会标记缺口。短暂停同样会留下断点。缺口不补零。撤销不会清除已提交且仍在保留期内的历史。
 
 ## 开发与验证
 
@@ -99,7 +118,7 @@ $keys = Join-Path $homeDir 'center.p12'
 .\mvnw.cmd -pl center "-Dtest=DeviceSessionsTest#d02TimesOutAtExactlyThirtySeconds" test
 ```
 
-[时间边界测试](src/test/java/io/github/llyyyq/nodesight/center/device/HeartbeatTest.java)还覆盖纳秒计数回绕。试点仅涉及 [D02、D03](../docs/requirements.md#91-m1a--设备和数据) 中的会话逻辑，指标新鲜度、历史缺口和去重等仍需联调。
+[时间边界测试](src/test/java/io/github/llyyyq/nodesight/center/device/HeartbeatTest.java)还覆盖纳秒计数回绕。上述三个用例只验证 [D02、D03](../docs/requirements.md#91-m1a--设备和数据) 中的会话逻辑。采样、历史与重连另见[发行包联调](../agent/README.md#windows-发行包联调)。
 
 ## 更新构建工具
 
