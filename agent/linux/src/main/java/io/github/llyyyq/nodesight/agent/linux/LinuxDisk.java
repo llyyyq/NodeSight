@@ -24,6 +24,15 @@ public final class LinuxDisk implements DiskSampler.Source {
             return id + " " + device + " " + root + " " + type + " " + source;
         }
 
+        String decodedRoot() {
+            return root.replace("\\040", " ").replace("\\011", "\t")
+                    .replace("\\012", "\n").replace("\\134", "\\");
+        }
+
+        boolean matches(Target saved) {
+            return type.equals(saved.fileSystem()) && decodedRoot().equals(saved.mountRoot());
+        }
+
         boolean matchesKey(String expected) {
             // 末段为 inode；此前的完整挂载记录可在访问路径之前核对。
             int end = expected.lastIndexOf(' ');
@@ -46,7 +55,7 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     interface Access {
-        Identity current(String expected) throws IOException;
+        Identity current(String expected, Target saved) throws IOException;
         Node descriptor(int fd, long expectedId) throws IOException;
     }
 
@@ -79,8 +88,16 @@ public final class LinuxDisk implements DiskSampler.Source {
 
     @Override
     public String identity(String expected) throws IOException {
+        return identity(expected, null);
+    }
+
+    private String identity(String expected, Target saved) throws IOException {
         loader.get();
-        var current = access.current(expected);
+        var current = access.current(expected, saved);
+        if (current != null && saved != null
+                && (!current.mount().matches(saved) || current.inode() != saved.inode())) {
+            throw new DiskSampler.TargetChangedException();
+        }
         return current == null ? null : current.key();
     }
 
@@ -125,7 +142,7 @@ public final class LinuxDisk implements DiskSampler.Source {
     Target bindTarget(Mapping mapping) throws IOException {
         try {
             loader.get();
-            var selected = access.current(null);
+            var selected = access.current(null, null);
             if (selected == null) {
                 throw new IOException();
             }
@@ -144,12 +161,12 @@ public final class LinuxDisk implements DiskSampler.Source {
     DiskSampler openTarget(Target target, Mapping mapping) {
         return DiskSampler.reopen(new DiskSampler.Source() {
             public String identity() throws IOException {
-                return LinuxDisk.this.identity();
+                return identity(null);
             }
 
             @Override
             public String identity(String expected) throws IOException {
-                return LinuxDisk.this.identity(expected);
+                return LinuxDisk.this.identity(expected, target);
             }
 
             public DiskSampler.Value capacity(String identity) throws IOException {
@@ -166,7 +183,7 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     private Snapshot snapshot(String identity, Mapping mapping, Target expected) throws IOException {
-        var selected = access.current(identity);
+        var selected = access.current(identity, expected);
         if (selected == null) {
             throw new DiskSampler.IdentityUnavailableException();
         }
@@ -199,9 +216,7 @@ public final class LinuxDisk implements DiskSampler.Source {
         if (!"ext4".equals(mount.type()) || !mapping.matches(mount, uuid)) {
             throw new IOException();
         }
-        String root = mount.root().replace("\\040", " ").replace("\\011", "\t")
-                .replace("\\012", "\n").replace("\\134", "\\");
-        return new Target(path, root, mount.type(), identity.inode(), uuid);
+        return new Target(path, mount.decodedRoot(), mount.type(), identity.inode(), uuid);
     }
 
     private static boolean mapped(Mount mount, UUID uuid) throws IOException {
@@ -249,7 +264,7 @@ public final class LinuxDisk implements DiskSampler.Source {
         if (!selected.matches(node)) {
             throw new DiskSampler.TargetChangedException();
         }
-        var current = access.current(selected.key());
+        var current = access.current(selected.key(), null);
         if (current == null) {
             throw new DiskSampler.IdentityUnavailableException();
         }
@@ -276,18 +291,16 @@ public final class LinuxDisk implements DiskSampler.Source {
         }
 
         @Override
-        public Identity current(String expected) throws IOException {
+        public Identity current(String expected, Target saved) throws IOException {
             if (!root.isAbsolute() || !root.equals(root.normalize()) || !root.equals(Path.of(root.toString()))) {
                 return null;
             }
             Mount mount;
             try (var reader = reader("/proc/self/mountinfo")) {
-                mount = reopening ? observeMount(reader, root.toString()) : mount(reader, root.toString());
+                mount = reopening ? observeMount(reader, root.toString(), expected, saved)
+                        : mount(reader, root.toString());
                 if (mount == null) {
                     return null;
-                }
-                if (expected != null && !mount.matchesKey(expected)) {
-                    throw new DiskSampler.TargetChangedException();
                 }
             }
             if (!root.equals(realPath())) {
@@ -341,13 +354,12 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     static Mount mount(BufferedReader reader, String target) throws IOException {
-        var mount = parseTable(reader, target);
+        var mount = parseTable(reader, target, null, null);
         return mount != null && supported(mount) ? mount : null;
     }
 
-    static Mount observeMount(BufferedReader reader, String target) throws IOException {
-        var mount = parseTable(reader, target);
-        // 已锁定实例必为本地块设备。明确不符时，在访问挂载路径前终止。
+    static Mount observeMount(BufferedReader reader, String target, String expected, Target saved) throws IOException {
+        var mount = parseTable(reader, target, expected, saved);
         if (mount != null && !supported(mount)) {
             throw new DiskSampler.TargetChangedException();
         }
@@ -358,43 +370,51 @@ public final class LinuxDisk implements DiskSampler.Source {
         return LOCAL.contains(mount.type()) && mount.source().startsWith("/dev/");
     }
 
-    private static Mount parseTable(BufferedReader reader, String target) throws IOException {
+    private static Mount parseTable(BufferedReader reader, String target, String expected, Target saved)
+            throws IOException {
         String escaped = target.replace("\\", "\\134").replace(" ", "\\040")
                 .replace("\t", "\\011").replace("\n", "\\012");
-        String[] found = null;
-        boolean duplicate = false;
+        Mount found = null;
+        boolean uncertain = false;
         for (String line; (line = reader.readLine()) != null;) {
             String[] columns = line.split(" ", 6);
             if (columns.length != 6) {
-                return null;
+                uncertain = true;
+                continue;
             }
             if (!escaped.equals(columns[4])) {
                 continue;
             }
-            if (!columns[0].matches("[1-9][0-9]*")) {
-                return null;
+            Mount record = parseMount(columns);
+            if (record == null) {
+                uncertain = true;
+                continue;
             }
-            // 先识别叠挂，不能让上层不支持的文件系统掩盖实例变化。
-            if (found != null && !found[0].equals(columns[0])) {
+            // 逐条处理确证的矛盾；重复或残缺记录只使本轮不可用，不能遮蔽其他证据。
+            if (expected != null && !record.matchesKey(expected)
+                    || found != null && found.id() != record.id()
+                    || saved != null && !record.matches(saved)) {
                 throw new DiskSampler.TargetChangedException();
             }
-            duplicate |= found != null;
-            found = columns;
+            uncertain |= found != null;
+            found = record;
         }
-        return found == null || duplicate ? null : parseMount(found);
+        return uncertain ? null : found;
     }
+
 
     private static Mount parseMount(String[] columns) {
         int separator = columns[5].indexOf(" - ");
-        if (separator < 0 || !columns[0].matches("[1-9][0-9]*")
+        if (separator <= 0 || !columns[0].matches("[1-9][0-9]*") || !columns[1].matches("[0-9]+")
                 || !columns[2].matches("[0-9]+:[0-9]+") || !columns[3].startsWith("/")) {
             return null;
         }
-        String[] fs = columns[5].substring(separator + 3).split(" ", 3);
-        if (fs.length != 3 || fs[0].isEmpty() || fs[1].isEmpty() || fs[2].isEmpty()) {
+        String[] fs = columns[5].substring(separator + 3).split(" ", -1);
+        if (fs.length != 3 || fs[0].isEmpty() || fs[2].isEmpty()) {
             return null;
         }
         try {
+            Long.parseLong(columns[1]);
             String[] parts = columns[2].split(":");
             long major = Integer.parseUnsignedInt(parts[0]);
             long minor = Integer.parseUnsignedInt(parts[1]);

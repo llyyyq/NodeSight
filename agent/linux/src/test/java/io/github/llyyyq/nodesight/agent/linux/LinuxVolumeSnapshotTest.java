@@ -395,11 +395,82 @@ class LinuxVolumeSnapshotTest {
         }
     }
 
+    private static final String ROW = "35 1 8:1 / @ rw - ext4 /dev/a rw\n";
+    private static final String OTHER = "37 1 8:2 / @ rw - ext4 /dev/b rw\n";
+
+    @Test
+    void duplicateOtherMountStillProvesReplacement() throws IOException {
+        checkTableChange(OTHER + OTHER);
+        checkTableChange("invalid\n" + OTHER);
+    }
+
+    @Test
+    void differentMountWithEmptySourceStillProvesReplacement() throws IOException {
+        checkTableChange("37 1 0:9 / @ rw - tmpfs  rw\n");
+    }
+
+    private void checkTableChange(String rows) throws IOException {
+        var table = new Table();
+        var disk = table.disk();
+        var saved = disk.bindTarget(table.store);
+        var running = disk.openTarget(saved, table.store);
+        assertEquals(COMPLETE_A, running.sample());
+        int before = table.paths;
+        table.rows = rows;
+        assertInstanceOf(DiskSampler.Missing.class, running.sample());
+        table.rows = ROW;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        assertEquals(before, table.paths);
+        table.store.check(2, 2, 2);
+    }
+
+    @Test
+    void insufficientMountEvidenceAllowsRecheck() throws IOException {
+        var table = new Table();
+        var disk = table.disk();
+        var running = disk.openTarget(disk.bindTarget(table.store), table.store);
+        assertEquals(COMPLETE_A, running.sample());
+        for (String rows : List.of("", ROW + ROW, OTHER.replace("@", "@/other"),
+                ROW + "37 1 8:2 / @ rw\n", ROW + OTHER.replace(" - ", " "),
+                ROW + OTHER.replace("8:2", "8:x"), ROW + OTHER.replace("37 ", "0 "),
+                ROW + OTHER.replace("37 ", "9".repeat(30) + " "),
+                ROW + OTHER.replace("8:2", "4294967296:1"))) {
+            table.rows = rows;
+            assertInstanceOf(DiskSampler.Missing.class, running.sample());
+            table.rows = ROW;
+            assertEquals(COMPLETE_A, running.sample());
+        }
+    }
+
+    @Test
+    void persistentFieldsCheckedBeforeOpeningOnFirstAttempt() throws IOException {
+        var table = new Table();
+        var disk = table.disk();
+        var saved = new Target("/data", "/root one", "ext4", 2, FS);
+        var running = disk.openTarget(saved, table.store);
+        String valid = ROW.replace(" / @", " /root\\040one @");
+        for (String rows : List.of(ROW, valid.replace("ext4", "xfs"))) {
+            table.rows = rows;
+            assertInstanceOf(DiskSampler.Missing.class, running.sample());
+            assertEquals(0, table.paths);
+        }
+        table.rows = valid;
+        table.inode = 3;
+        assertInstanceOf(DiskSampler.Missing.class, running.sample());
+        table.store.check(0, 0, 0);
+        table.inode = 2;
+        assertEquals(COMPLETE_A, running.sample());
+        table.store.check(1, 1, 1);
+    }
+
     private enum Fault { DENIED, IO, DEVICE, FD }
 
     private static final class Table extends Proc {
         private static final Path ROOT = Path.of(java.io.File.separatorChar == '\\' ? "C:/data" : "/data");
         private final PathStore store = new PathStore(Change.NONE);
+        private String rows;
+        private long inode = 2;
+        private int paths;
         private int id = 35;
         private int changeAt, lookups;
         private boolean changed, injected;
@@ -423,6 +494,9 @@ class LinuxVolumeSnapshotTest {
             String row = descriptor ? "mnt_id: " + (other ? 37 : id)
                     : (other ? "37 1 8:2" : id + " 1 8:1") + " / " + ROOT.toString().replace("\\", "\\134")
                     + " rw - ext4 /dev/" + (other ? "b" : "a") + " rw";
+            if (!descriptor && rows != null) {
+                row = rows.replace("@", ROOT.toString().replace("\\", "\\134"));
+            }
             return new BufferedReader(new StringReader(row));
         }
 
@@ -430,6 +504,7 @@ class LinuxVolumeSnapshotTest {
 
         @Override
         Path realPath() throws IOException {
+            paths++;
             if (injected && fault == Fault.DENIED) {
                 failedLookups++;
                 throw new AccessDeniedException("");
@@ -446,7 +521,7 @@ class LinuxVolumeSnapshotTest {
                 }
                 throw new IOException();
             }
-            return new Node(mount, 2049, 2, true);
+            return new Node(mount, 2049, inode, true);
         }
 
         void inject(Fault fault, int step, boolean changed) {
@@ -574,7 +649,7 @@ class LinuxVolumeSnapshotTest {
         private int untilFault;
         private IOException fault;
 
-        public Identity current(String expected) throws IOException {
+        public Identity current(String expected, Target saved) throws IOException {
             if (untilFault > 0 && --untilFault == 0) {
                 if (fault != null) {
                     throw fault;
@@ -584,7 +659,7 @@ class LinuxVolumeSnapshotTest {
             if (table == null) {
                 return path;
             }
-            var mount = LinuxDisk.observeMount(new java.io.BufferedReader(new java.io.StringReader(table)), "/data");
+            var mount = LinuxDisk.observeMount(new java.io.BufferedReader(new java.io.StringReader(table)), "/data", expected, saved);
             return mount == null ? null : new Identity(mount, path.inode());
         }
 
