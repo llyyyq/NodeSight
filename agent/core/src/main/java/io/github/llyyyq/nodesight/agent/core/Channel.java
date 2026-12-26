@@ -14,14 +14,31 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySampler memory) {
+record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySampler memory,
+               NetworkSampler network, DiskSampler disk, TcpSampler tcp) {
+    Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySampler memory) {
+        this(client, binding, sampler, memory, null, null, null);
+    }
+
     void run() throws InterruptedException, IOException {
+        var enabled = binding.capabilities();
+        Protocol.require(!enabled.contains("disk") || disk != null);
+        Protocol.require(!enabled.contains("tcp") || tcp != null);
+        Protocol.require(!enabled.contains("network") || network != null);
         var worker = samplingWorker();
+        var diskWorker = enabled.contains("disk") ? samplingWorker() : null;
+        var tcpWorker = enabled.contains("tcp") ? samplingWorker() : null;
         try {
-            connect(new SamplingLane(sampler, memory, worker));
+            connect(new SamplingLane(sampler, memory, network, disk, tcp, worker, diskWorker, tcpWorker));
         } finally {
             // 系统调用可能忽略中断，不能用 ExecutorService.close 等待它返回。
             worker.shutdownNow();
+            if (diskWorker != null) {
+                diskWorker.shutdownNow();
+            }
+            if (tcpWorker != null) {
+                tcpWorker.shutdownNow();
+            }
         }
     }
 

@@ -1,24 +1,39 @@
 package io.github.llyyyq.nodesight.agent.core;
 
-import java.time.Instant;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
-/** 跨连接共用一个工作位。旧读取未返回时不排队，也不替换线程。 */
+/** 工作位跨连接复用，结果只属于发起读取的轮次。 */
 final class SamplingLane {
     static final long BUDGET = TimeUnit.MILLISECONDS.toNanos(1500);
-    private final AtomicReference<Round> current = new AtomicReference<>();
     private final CpuSampler cpu;
     private final MemorySampler memory;
-    private final Executor executor;
+    private final NetworkSampler network;
+    private final DiskSampler disk;
+    private final TcpSampler tcp;
+    private final Slot<Result> core;
+    private final Slot<DiskSampler.Sample> volume;
+    private final Slot<TcpSampler.Sample> connections;
     private volatile Runnable wakeup;
 
     SamplingLane(CpuSampler cpu, MemorySampler memory, Executor executor) {
+        this(cpu, memory, null, null, null, executor, null, null);
+    }
+
+    SamplingLane(CpuSampler cpu, MemorySampler memory, NetworkSampler network, DiskSampler disk,
+                 TcpSampler tcp, Executor worker, Executor diskWorker, Executor tcpWorker) {
         this.cpu = cpu;
         this.memory = memory;
-        this.executor = executor;
+        this.network = network;
+        this.disk = disk;
+        this.tcp = tcp;
+        core = new Slot<>(worker);
+        volume = new Slot<>(diskWorker);
+        connections = new Slot<>(tcpWorker);
     }
 
     void onIdle(Runnable wakeup) {
@@ -26,16 +41,16 @@ final class SamplingLane {
     }
 
     boolean busy() {
-        return current.get() != null;
+        return core.current.get() != null;
     }
 
-    record Result(long finished, Instant sampledAt, CpuSampler.Sample cpu, MemorySampler.Sample memory) {}
+    record Result(CpuSampler.Sample cpu, MemorySampler.Sample memory, NetworkSampler.Sample network) {}
 
-    // 每次投递独占一个结果槽，连接线程只持有当前会话、当前授权的最新一轮。
-    static final class Round {
+    static final class Round<T> {
         final long start;
         volatile boolean cancelled;
-        volatile Result result;
+        long finished;
+        volatile T result;
 
         Round(long start) {
             this.start = start;
@@ -44,55 +59,93 @@ final class SamplingLane {
         boolean expired(long now) {
             return now - start >= BUDGET;
         }
+
+        T timely() {
+            T published = result;
+            return published != null && !expired(finished) ? published : null;
+        }
     }
 
-    Round start(long now, LongSupplier clock, boolean baseline, boolean includeMemory) {
-        var round = new Round(now);
-        if (!current.compareAndSet(null, round)) {
-            return null;
+    private final class Slot<T> {
+        private final Executor executor;
+        private final AtomicReference<Round<T>> current = new AtomicReference<>();
+
+        Slot(Executor executor) {
+            this.executor = executor;
         }
-        Runnable task = () -> {
+
+        Round<T> start(long now, LongSupplier clock, Function<Round<T>, T> read) {
+            var round = new Round<T>(now);
+            if (!current.compareAndSet(null, round)) {
+                return null;
+            }
             try {
-                if (round.cancelled || round.expired(clock.getAsLong())) {
-                    return;
-                }
-                if (baseline) {
-                    cpu.reset();
-                }
-                CpuSampler.Sample value;
-                try {
-                    value = cpu.sample();
-                } catch (RuntimeException failure) {
-                    value = CpuSampler.Missing.READ_FAILED;
-                }
-                if (round.cancelled || round.expired(clock.getAsLong())) {
-                    return;
-                }
-                MemorySampler.Sample physical = null;
-                if (!baseline && includeMemory) {
+                executor.execute(() -> {
                     try {
-                        physical = memory.sample();
-                    } catch (RuntimeException failure) {
-                        physical = MemorySampler.Missing.READ_FAILED;
+                        if (current.get() != round || round.cancelled || round.expired(clock.getAsLong())) {
+                            return;
+                        }
+                        T value = read.apply(round);
+                        round.finished = clock.getAsLong();
+                        round.result = value;
+                    } finally {
+                        if (current.compareAndSet(round, null)) {
+                            var notifyIdle = wakeup;
+                            if (notifyIdle != null) {
+                                notifyIdle.run();
+                            }
+                        }
                     }
-                }
-                round.result = new Result(clock.getAsLong(), Instant.now(), value, physical);
-            } finally {
+                });
+            } catch (RuntimeException | Error failure) {
                 current.compareAndSet(round, null);
-                // 旧任务释放时唤醒当前连接，结果仍只属于投递它的轮次。
-                var notifyIdle = wakeup;
-                if (notifyIdle != null) {
-                    notifyIdle.run();
+                throw failure;
+            }
+            return round;
+        }
+    }
+
+    Round<Result> start(long now, LongSupplier clock, boolean baseline, boolean includeMemory) {
+        return start(now, clock, baseline, includeMemory, false);
+    }
+
+    Round<Result> start(long now, LongSupplier clock, boolean baseline, boolean includeMemory, boolean includeNetwork) {
+        return core.start(now, clock, round -> {
+            if (baseline) {
+                cpu.reset();
+                if (includeNetwork) {
+                    network.reset();
                 }
             }
-        };
+            var value = safe(cpu::sample, CpuSampler.Missing.READ_FAILED);
+            if (round.cancelled || round.expired(clock.getAsLong())) {
+                return null;
+            }
+            var rates = includeNetwork ? safe(network::sample, NO_RATES) : null;
+            if (round.cancelled || round.expired(clock.getAsLong())) {
+                return null;
+            }
+            var physical = !baseline && includeMemory ? safe(memory::sample, MemorySampler.Missing.READ_FAILED) : null;
+            return new Result(value, physical, rates);
+        });
+    }
+
+    static final NetworkSampler.Sample NO_RATES = new NetworkSampler.Sample(
+            NetworkSampler.Missing.READ_FAILED, NetworkSampler.Missing.READ_FAILED);
+
+    Round<DiskSampler.Sample> disk(long now, LongSupplier clock) {
+        return volume.start(now, clock, round -> safe(disk::sample, DiskSampler.Missing.READ_FAILED));
+    }
+
+    Round<TcpSampler.Sample> tcp(long now, LongSupplier clock) {
+        return connections.start(now, clock, round -> safe(tcp::sample, TcpSampler.Missing.READ_FAILED));
+    }
+
+    private static <T> T safe(Supplier<T> read, T missing) {
         try {
-            executor.execute(task);
-        } catch (RuntimeException | Error failure) {
-            // 同步执行器可能已运行完任务，不释放后来投递的工作位。
-            current.compareAndSet(round, null);
-            throw failure;
+            return read.get();
+        } catch (RuntimeException failure) {
+            return missing;
         }
-        return round;
     }
 }
