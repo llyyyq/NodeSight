@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "type": "metric.sample",
+  "deviceId": "demo-device-01",
+  "sessionId": "demo-session-01",
+  "epoch": 1,
+  "sequence": 1,
+  "sampledAt": "2026-12-23T02:24:05Z",
+  "metrics": {
+    "cpuPercent": 42.5,
+    "memoryTotalBytes": 8589934592,
+    "memoryAvailableBytes": 2147483648,
+    "diskTotalBytes": 53687091200,
+    "diskAvailableBytes": 0,
+    "networkRxBytesPerSec": 0,
+    "networkTxBytesPerSec": 12.25,
+    "tcpEstablished": 0
+  }
+}
