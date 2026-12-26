@@ -264,6 +264,29 @@ class LinuxVolumeSnapshotTest {
     }
 
     @Test
+    void d02SingleRemoteReplacementInvalidatesLockedVolume() throws IOException {
+        String a = "35 1 8:1 / /data rw - ext4 /dev/a rw\n";
+        var store = new PathStore(Change.NONE);
+        store.table = a;
+        var disk = store.disk();
+        var target = disk.bindTarget(store);
+        var running = disk.openTarget(target, store);
+        assertEquals(COMPLETE_A, running.sample());
+        store.table = "37 1 0:3 / /data rw - nfs host:/other rw\n";
+        assertThrows(IOException.class, () -> disk.bindTarget(store));
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        var retry = disk.openTarget(target, store);
+        assertInstanceOf(DiskSampler.Missing.class, retry.sample());
+        store.check(2, 2, 2);
+        store.table = a;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        store.check(2, 2, 2);
+        assertEquals(COMPLETE_A, retry.sample());
+        assertEquals(COMPLETE_A, disk.openTarget(target, store).sample());
+        store.check(4, 4, 4);
+    }
+
+    @Test
     void d02StackedMountInvalidatesLockedInstanceInEitherOrder() throws IOException {
         String a = "35 1 8:1 / /data rw - ext4 /dev/a rw\n";
         String b = "36 1 8:2 / /data rw - ext4 /dev/b rw\n";
@@ -368,7 +391,7 @@ class LinuxVolumeSnapshotTest {
             if (table == null) {
                 return path;
             }
-            var mount = LinuxDisk.mount(new java.io.BufferedReader(new java.io.StringReader(table)), "/data");
+            var mount = LinuxDisk.observeMount(new java.io.BufferedReader(new java.io.StringReader(table)), "/data");
             return mount == null ? null : new Identity(mount, path.inode());
         }
 

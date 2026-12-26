@@ -55,11 +55,11 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     public static DiskSampler select(Path mountPoint) {
-        return new DiskSampler(local(mountPoint));
+        return new DiskSampler(local(mountPoint, false));
     }
 
-    private static LinuxDisk local(Path mountPoint) {
-        return new LinuxDisk(mountPoint.toString(), new Proc(mountPoint), LinuxVolume::systemLibrary);
+    private static LinuxDisk local(Path mountPoint, boolean reopening) {
+        return new LinuxDisk(mountPoint.toString(), new Proc(mountPoint, reopening), LinuxVolume::systemLibrary);
     }
 
     @Override
@@ -104,7 +104,7 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     public static Target bind(Path mountPoint) throws IOException {
-        return local(mountPoint).bindTarget(LinuxDisk::mapped);
+        return local(mountPoint, false).bindTarget(LinuxDisk::mapped);
     }
 
     Target bindTarget(Mapping mapping) throws IOException {
@@ -123,7 +123,7 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     public static DiskSampler reopen(Target target) {
-        return local(Path.of(target.mountPoint())).openTarget(target, LinuxDisk::mapped);
+        return local(Path.of(target.mountPoint()), true).openTarget(target, LinuxDisk::mapped);
     }
 
     DiskSampler openTarget(Target target, Mapping mapping) {
@@ -233,7 +233,7 @@ public final class LinuxDisk implements DiskSampler.Source {
         }
     }
 
-    private record Proc(Path root) implements Access {
+    private record Proc(Path root, boolean reopening) implements Access {
         @Override
         public Identity current() throws IOException {
             if (!root.isAbsolute() || !root.equals(root.normalize()) || !root.equals(Path.of(root.toString()))) {
@@ -241,7 +241,7 @@ public final class LinuxDisk implements DiskSampler.Source {
             }
             Mount mount;
             try (var reader = Files.newBufferedReader(Path.of("/proc/self/mountinfo"))) {
-                mount = mount(reader, root.toString());
+                mount = reopening ? observeMount(reader, root.toString()) : mount(reader, root.toString());
             }
             if (mount == null || !root.equals(root.toRealPath())) {
                 return null;
@@ -290,6 +290,24 @@ public final class LinuxDisk implements DiskSampler.Source {
     }
 
     static Mount mount(BufferedReader reader, String target) throws IOException {
+        var mount = parseTable(reader, target);
+        return mount != null && supported(mount) ? mount : null;
+    }
+
+    static Mount observeMount(BufferedReader reader, String target) throws IOException {
+        var mount = parseTable(reader, target);
+        // 已锁定实例必为本地块设备。明确不符时，在访问挂载路径前终止。
+        if (mount != null && !supported(mount)) {
+            throw new DiskSampler.TargetChangedException();
+        }
+        return mount;
+    }
+
+    private static boolean supported(Mount mount) {
+        return LOCAL.contains(mount.type()) && mount.source().startsWith("/dev/");
+    }
+
+    private static Mount parseTable(BufferedReader reader, String target) throws IOException {
         String escaped = target.replace("\\", "\\134").replace(" ", "\\040")
                 .replace("\t", "\\011").replace("\n", "\\012");
         String[] found = null;
@@ -322,7 +340,7 @@ public final class LinuxDisk implements DiskSampler.Source {
             return null;
         }
         String[] fs = columns[5].substring(separator + 3).split(" ", 3);
-        if (fs.length != 3 || !LOCAL.contains(fs[0]) || !fs[1].startsWith("/dev/")) {
+        if (fs.length != 3 || fs[0].isEmpty() || fs[1].isEmpty() || fs[2].isEmpty()) {
             return null;
         }
         try {
