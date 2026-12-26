@@ -11,6 +11,8 @@ hs_err_pid*.log
 nodesight.db
 nodesight.db-*
 nodesight.lock
+binding.json
+.binding-*.tmp
 
 # 本机开发环境
 .idea/
