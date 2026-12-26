@@ -16,6 +16,7 @@ final class ReportSession {
     private static final long HEARTBEAT = TimeUnit.SECONDS.toNanos(10);
     private static final long PERIOD = CpuSampler.DEFAULT_PERIOD.toNanos();
     private final CpuSampler sampler;
+    private final MemorySampler memory;
     private final String device;
     private final String session;
     private final Set<Long> pending = new HashSet<>();
@@ -28,11 +29,31 @@ final class ReportSession {
     private long epoch;
     private String state;
 
-    ReportSession(String device, String welcome, CpuSampler sampler, long now) throws IOException {
+    ReportSession(Binding local, String welcome, CpuSampler sampler, MemorySampler memory, long now) throws IOException {
+        String device = local.deviceId();
         var node = parse(welcome);
         require("connected".equals(field(node, "type")) && device.equals(field(node, "deviceId")));
         session = field(node, "sessionId");
         require(UUID.fromString(session).toString().equals(session));
+        var offered = node.get("metricCapabilities");
+        var supported = new HashSet<String>();
+        if (offered == null) {
+            supported.add("cpu");
+        } else {
+            if (!offered.isArray()) {
+                throw new Incompatible();
+            }
+            for (var item : offered) {
+                if (!item.isTextual() || !item.textValue().matches("[a-z][a-z0-9._-]{0,31}")
+                        || !supported.add(item.textValue())) {
+                    throw new Incompatible();
+                }
+            }
+        }
+        if (!supported.containsAll(local.capabilities())) {
+            throw new Incompatible();
+        }
+        this.memory = local.capabilities().contains("memory") ? memory : null;
         this.device = device;
         this.sampler = sampler;
         sampler.reset();
@@ -58,7 +79,11 @@ final class ReportSession {
         nextSample = now + PERIOD;
         var value = sampler.sample();
         pending.add(++sequence);
-        return metric(device, session, epoch, sequence, Instant.now(), value).toString();
+        if (memory == null) {
+            return metric(device, session, epoch, sequence, Instant.now(), value).toString();
+        }
+        var physical = memory.sample();
+        return metric(device, session, epoch, sequence, Instant.now(), value, physical).toString();
     }
 
     void receive(String text, LongSupplier now) throws IOException {

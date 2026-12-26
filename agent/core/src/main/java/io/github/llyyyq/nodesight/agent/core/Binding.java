@@ -16,7 +16,14 @@ import java.util.UUID;
 
 import static io.github.llyyyq.nodesight.agent.core.Protocol.*;
 
-record Binding(String center, String certificate, String deviceId, String credential) {
+record Binding(String center, String certificate, String deviceId, String credential, List<String> capabilities) {
+    static final List<String> CPU = List.of("cpu");
+    static final List<String> CPU_MEMORY = List.of("cpu", "memory");
+
+    Binding(String center, String certificate, String deviceId, String credential) {
+        this(center, certificate, deviceId, credential, CPU);
+    }
+
     static URI target(String url) throws IOException {
         require(url.matches("https://127[.]0[.]0[.]1:[1-9][0-9]{0,4}"));
         URI uri = URI.create(url);
@@ -25,6 +32,10 @@ record Binding(String center, String certificate, String deviceId, String creden
     }
 
     Binding {
+        capabilities = List.copyOf(capabilities);
+        if (!capabilities.equals(CPU) && !(capabilities.size() == 2 && capabilities.containsAll(CPU_MEMORY))) {
+            throw new IllegalArgumentException("Invalid capabilities");
+        }
         if (!UUID.fromString(deviceId).toString().equals(deviceId)
                 || !credential.matches("[a-zA-Z0-9._~+/-]+=*")) {
             throw new IllegalArgumentException();
@@ -46,7 +57,14 @@ record Binding(String center, String certificate, String deviceId, String creden
         try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
             byte[] bytes = input.readNBytes(65537);
             require(bytes.length <= 65536);
-            return JSON.readValue(bytes, Binding.class);
+            var node = JSON.readTree(bytes);
+            require(node.isObject());
+            if (!node.has("capabilities")) {
+                // 仅旧文件允许省略。显式 null 或错误类型不能降级。
+                ((com.fasterxml.jackson.databind.node.ObjectNode) node).putArray("capabilities").add("cpu");
+            }
+            require(node.path("capabilities").isArray());
+            return JSON.treeToValue(node, Binding.class);
         }
     }
 

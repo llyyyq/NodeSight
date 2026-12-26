@@ -91,9 +91,13 @@ class PackagedCpuTest {
     }
 
     private String bind(Center center, String url, Path certificate) throws Exception {
+        return bind(center, url, certificate, false);
+    }
+
+    private String bind(Center center, String url, Path certificate, boolean memory) throws Exception {
         Path data = temp.resolve("agent");
         // 仅用测试输入替代交互终端，仍走实际兑换和凭据落盘。
-        Agent.bind(data, url, certificate, "windows", () -> "YES", () -> {
+        Agent.bind(data, url, certificate, "windows", memory, () -> "YES", () -> {
             try {
                 var code = Pattern.compile("\\bcode=(\\S+)").matcher(center.command("issue cpu-test"));
                 assertTrue(code.find(), "Invitation not issued");
@@ -210,6 +214,60 @@ class PackagedCpuTest {
             }
         }
         return new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader());
+    }
+
+    @Test
+    @Timeout(100)
+    @EnabledIfSystemProperty(named = "nodesight.packagedMemory", matches = "true")
+    void jointMemoryLifecycle() throws Exception {
+        var cert = generateCertificate();
+        try (var center = new Center(0)) {
+            String id = bind(center, center.line(), cert, true);
+            Process agent = runAgent();
+            try {
+                String query = "history " + id + " 15";
+                center.await("list", PackagedCpuTest::jointFresh, "joint CPU and memory");
+                var first = center.command(query);
+                assertTrue(first.lines().anyMatch(PackagedCpuTest::jointSample));
+                center.change("pause", id);
+                var paused = history(center.command(query));
+                awaitPausedHeartbeat(center);
+                assertTrue(paused.keySet().equals(history(center.command(query)).keySet()));
+                center.change("resume", id);
+                assertTrue("STALE".equals(field(center.command("list"), "memoryStatus")));
+                center.await(query, rows -> rows.lines().filter(PackagedCpuTest::jointSample).anyMatch(row -> {
+                    var key = new Key(field(row, "sessionId"), field(row, "sequence"));
+                    return !paused.containsKey(key) && "true".equals(field(row, "memoryGap"))
+                            && "true".equals(field(row, "gap"));
+                }), "joint sample after resume");
+                center.await("list", PackagedCpuTest::jointFresh, "recovered memory");
+                center.change("revoke", id);
+                assertTrue(agent.waitFor(12, TimeUnit.SECONDS));
+                assertEquals(1, agent.exitValue());
+            } finally {
+                stop(agent);
+            }
+        }
+    }
+
+    private static boolean jointFresh(String rows) {
+        return fresh(rows) && "FRESH".equals(field(rows, "memoryStatus"))
+                && !"-".equals(field(rows, "lastMemoryAt")) && jointSample(rows);
+    }
+
+    private static boolean jointSample(String row) {
+        if (!sample(row)) {
+            return false;
+        }
+        try {
+            long total = Long.parseLong(field(row, "memoryTotalBytes"));
+            long available = Long.parseLong(field(row, "memoryAvailableBytes"));
+            double used = Double.parseDouble(field(row, "memoryUsedPercent"));
+            return total > 0 && available >= 0 && available <= total
+                    && Math.abs(used - (total - available) / (double) total * 100) <= 0.01;
+        } catch (NumberFormatException missing) {
+            return false;
+        }
     }
 
     private void awaitPausedHeartbeat(Center center) throws Exception {

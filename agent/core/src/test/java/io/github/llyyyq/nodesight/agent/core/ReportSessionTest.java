@@ -19,7 +19,8 @@ class ReportSessionTest {
         session = UUID.randomUUID().toString();
         String welcome = JSON.createObjectNode().put("type", "connected").put("sessionId", session)
                 .put("deviceId", device).toString();
-        var connection = new ReportSession(device, welcome, sampler, 0);
+        var binding = new Binding("https://127.0.0.1:443", "test", device, "dummy");
+        var connection = new ReportSession(binding, welcome, sampler, new MemorySampler(() -> fail()), 0);
         assertEquals("heartbeat", parse(connection.next(0)).path("type").asText());
         assertNull(connection.next(0));
         return connection;

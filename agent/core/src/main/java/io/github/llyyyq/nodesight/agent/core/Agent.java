@@ -24,22 +24,22 @@ import static io.github.llyyyq.nodesight.agent.core.Protocol.*;
 public final class Agent {
     private Agent() {}
 
-    public static int start(String[] args, String platform, CpuSampler.Source source) {
+    public static int start(String[] args, String platform, CpuSampler.Source source, MemorySampler.Source memory) {
         try {
-            if (args.length == 4 && args[0].equals("bind")) {
+            if ((args.length == 4 || args.length == 5 && "--memory".equals(args[4])) && args[0].equals("bind")) {
                 var console = System.console();
                 require(console != null);
-                bind(Path.of(args[1]), args[2], Path.of(args[3]), platform,
+                bind(Path.of(args[1]), args[2], Path.of(args[3]), platform, args.length == 5,
                         () -> console.readLine("输入 YES 同意绑定及运行时上报，其他输入取消 > "),
                         () -> console.readPassword("一次性绑定码 > "));
             } else if (args.length == 2 && args[0].equals("run")) {
                 var binding = Binding.load(Path.of(args[1]));
                 Binding.target(binding.center());
                 try (var client = client(Base64.getDecoder().decode(binding.certificate()))) {
-                    new Channel(client, binding, new CpuSampler(source)).run();
+                    new Channel(client, binding, new CpuSampler(source), new MemorySampler(memory)).run();
                 }
             } else {
-                System.err.println("bind <data-dir> <center-url> <certificate.cer> | run <data-dir>");
+                System.err.println("bind <data-dir> <center-url> <certificate.cer> [--memory] | run <data-dir>");
                 return 2;
             }
             return 0;
@@ -51,14 +51,21 @@ public final class Agent {
 
     static void bind(Path dir, String url, Path cert, String platform,
                      Supplier<String> consent, Supplier<char[]> secret) throws Exception {
+        bind(dir, url, cert, platform, false, consent, secret);
+    }
+
+    static void bind(Path dir, String url, Path cert, String platform, boolean memory,
+                     Supplier<String> consent, Supplier<char[]> secret) throws Exception {
+        var capabilities = memory ? Binding.CPU_MEMORY : Binding.CPU;
         var target = Binding.target(url);
         require(Files.notExists(Binding.destination(dir), LinkOption.NOFOLLOW_LINKS));
         require(Files.size(cert) <= 32768);
         byte[] bytes = CertificateFactory.getInstance("X.509")
                 .generateCertificate(new ByteArrayInputStream(Files.readAllBytes(cert))).getEncoded();
         try (var client = client(bytes)) {
-            System.out.printf("目标 %s，平台 %s，能力 cpu。上报设备和会话编号、序号、UTC 采集时间、"
-                    + "整机 CPU 百分比或缺失原因。每 5 秒采样，10 秒心跳，历史保留 24 小时。%n", url, platform);
+            System.out.printf("目标 %s，平台 %s，能力 %s。上报设备和会话编号、授权编号 epoch、序号、UTC 采集时间、"
+                    + "整机 CPU 百分比%s或缺失原因。每 5 秒采样，10 秒心跳，历史保留 24 小时。%n",
+                    url, platform, capabilities, memory ? "、整机物理内存总量和可用量（字节）" : "");
             if (!"YES".equals(consent.get())) {
                 return;
             }
@@ -67,7 +74,7 @@ public final class Agent {
             HttpRequest request;
             try {
                 var body = JSON.createObjectNode().put("platform", platform);
-                body.putArray("capabilities").add("cpu");
+                body.set("capabilities", JSON.valueToTree(capabilities));
                 request = HttpRequest.newBuilder(target.resolve("/api/v1/devices/bind"))
                         .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + new String(code))
                         .header("Content-Type", "application/json")
@@ -83,7 +90,7 @@ public final class Agent {
             try {
                 var node = parse(response.body());
                 new Binding(url, Base64.getEncoder().encodeToString(bytes), field(node, "deviceId"),
-                        field(node, "credential")).save(dir);
+                        field(node, "credential"), capabilities).save(dir);
             } catch (Exception failure) {
                 System.err.println("凭据未确认保存，请在中心核查并撤销遗留绑定。");
                 throw failure;

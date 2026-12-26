@@ -48,12 +48,14 @@ class TlsTest {
             }
         });
         String id = UUID.randomUUID().toString();
+        var requests = new java.util.concurrent.LinkedBlockingQueue<String>();
         server.createContext("/api/v1/devices/bind", exchange -> {
             try (exchange) {
                 if (!"Bearer temporary".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
                     exchange.sendResponseHeaders(401, -1);
                     return;
                 }
+                requests.add(Protocol.JSON.readTree(exchange.getRequestBody()).path("capabilities").toString());
                 byte[] body = Protocol.JSON.createObjectNode().put("deviceId", id)
                         .put("credential", "dummy").toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(201, body.length);
@@ -75,9 +77,17 @@ class TlsTest {
             assertArrayEquals(new char[code.length], code);
             var binding = Binding.load(dir);
             assertEquals(id, binding.deviceId());
+            assertEquals("[\"cpu\"]", requests.remove());
+            assertEquals(Binding.CPU, binding.capabilities());
+            var joint = dir.resolve("joint");
+            Agent.bind(joint, target, cert, "windows", true, () -> "NO", () -> fail("Missing consent"));
+            assertFalse(Files.exists(Binding.destination(joint)));
+            Agent.bind(joint, target, cert, "windows", true, () -> "YES", () -> "temporary".toCharArray());
+            assertEquals("[\"cpu\",\"memory\"]", requests.remove());
+            assertEquals(Binding.CPU_MEMORY, Binding.load(joint).capabilities());
             assertThrows(java.io.IOException.class, () -> Agent.bind(dir, target, cert, "linux",
                     () -> "YES", () -> fail("Read code despite existing binding")));
-            var channel = new Channel(client, binding, new CpuSampler(() -> { throw new AssertionError(); }));
+            var channel = new Channel(client, binding, new CpuSampler(() -> fail()), new MemorySampler(() -> fail()));
             assertTimeoutPreemptively(Duration.ofSeconds(5),
                     () -> assertThrows(java.io.IOException.class, channel::run));
         } finally {

@@ -54,6 +54,23 @@ final class Protocol {
     }
 
     static JsonNode metric(String id, String session, long epoch, long sequence, Instant time,
+                           CpuSampler.Sample cpu, MemorySampler.Sample memory) {
+        var node = (com.fasterxml.jackson.databind.node.ObjectNode) metric(id, session, epoch, sequence, time, cpu);
+        var metrics = node.withObject("/metrics");
+        switch (memory) {
+            case MemorySampler.Value(long total, long available) -> metrics
+                    .put("memoryTotalBytes", total).put("memoryAvailableBytes", available);
+            case MemorySampler.TotalOnly(long total) -> {
+                metrics.put("memoryTotalBytes", total);
+                node.withObject("/missingReasons").put("memoryAvailableBytes", "UNAVAILABLE");
+            }
+            case MemorySampler.Missing reason -> node.withObject("/missingReasons").put("memory",
+                    reason == MemorySampler.Missing.DENIED ? "PERMISSION_DENIED" : "UNAVAILABLE");
+        }
+        return node;
+    }
+
+    static JsonNode metric(String id, String session, long epoch, long sequence, Instant time,
                            CpuSampler.Sample sample) {
         if (epoch <= 0 || sequence <= 0) {
             throw new IllegalArgumentException();

@@ -12,7 +12,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
-record Channel(HttpClient client, Binding binding, CpuSampler sampler) {
+record Channel(HttpClient client, Binding binding, CpuSampler sampler, MemorySampler memory) {
     void run() throws InterruptedException, IOException {
         int backoff = 1000;
         while (true) {
@@ -27,7 +27,7 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler) {
                 if (welcome == null) {
                     throw new IOException();
                 }
-                var session = new ReportSession(binding.deviceId(), welcome, sampler, System.nanoTime());
+                var session = new ReportSession(binding, welcome, sampler, memory, System.nanoTime());
                 long connected = System.nanoTime();
                 while (true) {
                     inbox.drain(session);
@@ -44,7 +44,7 @@ record Channel(HttpClient client, Binding binding, CpuSampler sampler) {
                     }
                 }
             } catch (Protocol.Incompatible incompatible) {
-                System.err.println("中心协议版本不兼容，请核对中心和采集端版本。");
+                System.err.println("中心协议或指标能力不兼容，请先升级中心并核对绑定能力。");
                 throw incompatible;
             } catch (ExecutionException error) {
                 if (error.getCause() instanceof WebSocketHandshakeException handshake
