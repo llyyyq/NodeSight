@@ -19,6 +19,8 @@ class HostSamplingTest {
     private final ArrayDeque<Runnable> core = new ArrayDeque<>(), disk = new ArrayDeque<>(), tcp = new ArrayDeque<>();
     private long now;
     private int reads;
+    private int memoryReads;
+    private int networkReads;
     private long diskDuration;
     private int diskReads;
     private boolean diskFailure;
@@ -31,9 +33,14 @@ class HostSamplingTest {
                 }
                 return new CpuSampler.Counters(1, ++reads, reads);
             }),
-            new MemorySampler(() -> new MemorySampler.Value(10, 0)),
-            NetworkSampler.reopen(card, () -> new NetworkSampler.Reading(card,
-                    new NetworkSampler.Octets(10), new NetworkSampler.Octets(20))),
+            new MemorySampler(() -> {
+                memoryReads++;
+                return new MemorySampler.Value(10, 0);
+            }),
+            NetworkSampler.reopen(card, () -> {
+                networkReads++;
+                return new NetworkSampler.Reading(card, new NetworkSampler.Octets(10), new NetworkSampler.Octets(20));
+            }),
             DiskSampler.reopen(new DiskSampler.Source() {
                 public String identity() { return "local"; }
                 public DiskSampler.Value capacity(String id) {
@@ -109,6 +116,97 @@ class HostSamplingTest {
     }
 
     @Test
+    void cpuRecoveryKeepsAllOtherMetrics() throws Exception {
+        checkCpuRecovery(all);
+    }
+
+    @Test
+    void cpuRecoveryKeepsMemoryWithoutIndependentLanes() throws Exception {
+        checkCpuRecovery(List.of("cpu", "memory"));
+    }
+
+    @Test
+    void cpuRecoveryKeepsNetworkWithoutIndependentLanes() throws Exception {
+        checkCpuRecovery(List.of("cpu", "network"));
+    }
+
+    private void checkCpuRecovery(List<String> enabled) throws Exception {
+        var c = open(enabled, all);
+        core.remove().run();
+        for (int sequence = 1; sequence <= 4; sequence++) {
+            long tick = sequence * 5000L;
+            if (tick % 10000 == 0) {
+                assertEquals("heartbeat", field(parse(at(c, tick)), "type"));
+                c.receive(ACTIVE, () -> now);
+            }
+            cpuFailure = sequence == 1;
+            assertNull(at(c, tick));
+            if (enabled.contains("disk")) {
+                disk.remove().run();
+                tcp.remove().run();
+            }
+            long finish = tick == 10000 ? 10900 : tick;
+            now = finish * 1_000_000;
+            if (!core.isEmpty()) {
+                core.remove().run();
+            }
+            String message = at(c, finish);
+            assertNotNull(message, "missing frame at " + tick);
+            var point = parse(message);
+            assertEquals(sequence, point.path("sequence").asLong());
+            var metrics = point.required("metrics");
+            assertEquals(enabled.contains("memory") ? sequence : 0, memoryReads);
+            assertEquals(enabled.contains("network") ? sequence + 1 : 0, networkReads);
+            if (enabled.contains("memory")) {
+                assertEquals(10, metrics.path("memoryTotalBytes").asInt(-1));
+                assertEquals(0, metrics.path("memoryAvailableBytes").asInt(-1));
+            }
+            if (enabled.contains("network")) {
+                assertEquals(0, metrics.path("networkRxBytesPerSec").asDouble(-1));
+                assertEquals(0, metrics.path("networkTxBytesPerSec").asDouble(-1));
+            }
+            if (enabled.contains("disk")) {
+                assertEquals(42, metrics.path("diskTotalBytes").asInt());
+                assertEquals(2, metrics.path("tcpEstablished").asInt());
+            }
+            if (sequence < 4) {
+                assertEquals(sequence == 1 ? "UNAVAILABLE" : "NO_INTERVAL",
+                        point.at("/missingReasons/cpuPercent").asText());
+                assertFalse(metrics.has("cpuPercent"));
+            } else {
+                assertEquals(50, metrics.path("cpuPercent").asDouble(-1));
+            }
+            if (sequence == 3) {
+                assertEquals(2, reads);
+                assertNull(at(c, 15900));
+                assertTrue(core.isEmpty() && disk.isEmpty() && tcp.isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void cpuOnlyStillWaitsForFullRecoveryInterval() throws Exception {
+        var c = open(List.of("cpu"), all);
+        core.remove().run();
+        cpuFailure = true;
+        assertNull(at(c, 5000));
+        core.remove().run();
+        assertEquals("UNAVAILABLE", parse(at(c, 5000)).at("/missingReasons/cpuPercent").asText());
+        cpuFailure = false;
+        assertEquals("heartbeat", field(parse(at(c, 10000)), "type"));
+        c.receive(ACTIVE, () -> now);
+        assertNull(at(c, 10000));
+        now = 10_900_000_000L;
+        core.remove().run();
+        assertEquals("NO_INTERVAL", parse(at(c, 10900)).at("/missingReasons/cpuPercent").asText());
+        assertNull(at(c, 15899));
+        assertTrue(core.isEmpty());
+        assertNull(at(c, 15900));
+        core.remove().run();
+        assertEquals(50, parse(at(c, 15900)).at("/metrics/cpuPercent").asDouble(-1));
+    }
+
+    @Test
     void cpuBaselineAfterFailureDoesNotMoveDiskTick() throws Exception {
         var c = open(List.of("cpu", "disk"), all);
         core.remove().run();
@@ -129,7 +227,9 @@ class HostSamplingTest {
         assertEquals(1, disk.size());
         assertTrue(core.isEmpty());
         disk.remove().run();
-        assertEquals(42, parse(at(c, 15000)).at("/metrics/diskTotalBytes").asLong());
+        var frame = parse(at(c, 15000));
+        assertEquals(42, frame.at("/metrics/diskTotalBytes").asLong());
+        assertEquals("NO_INTERVAL", frame.at("/missingReasons/cpuPercent").asText());
     }
 
     @Test

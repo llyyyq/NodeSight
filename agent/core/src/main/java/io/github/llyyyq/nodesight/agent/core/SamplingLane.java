@@ -106,10 +106,13 @@ final class SamplingLane {
     }
 
     Round<Result> start(long now, LongSupplier clock, boolean baseline, boolean includeMemory) {
-        return start(now, clock, baseline, includeMemory, false);
+        return start(now, clock, baseline ? Mode.BASELINE : Mode.REGULAR, includeMemory, false);
     }
 
-    Round<Result> start(long now, LongSupplier clock, boolean baseline, boolean includeMemory, boolean includeNetwork) {
+    enum Mode { BASELINE, REGULAR, WAIT_CPU }
+
+    Round<Result> start(long now, LongSupplier clock, Mode mode, boolean includeMemory, boolean includeNetwork) {
+        boolean baseline = mode == Mode.BASELINE;
         return core.start(now, clock, round -> {
             if (baseline) {
                 cpu.reset();
@@ -117,7 +120,8 @@ final class SamplingLane {
                     network.reset();
                 }
             }
-            var value = safe(cpu::sample, CpuSampler.Missing.READ_FAILED);
+            var value = mode == Mode.WAIT_CPU ? CpuSampler.Missing.INVALID_INTERVAL
+                    : safe(cpu::sample, CpuSampler.Missing.READ_FAILED);
             if (round.cancelled || round.expired(clock.getAsLong())) {
                 return null;
             }

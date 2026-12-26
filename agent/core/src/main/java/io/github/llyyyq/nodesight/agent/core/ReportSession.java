@@ -30,6 +30,7 @@ final class ReportSession implements AutoCloseable {
     private long nextBeat;
     private long nextSample;
     private long coreReadyAt;
+    private long cpuReadyAt;
     private boolean cadenceStarted;
     private long retryAt;
     private boolean waiting;
@@ -123,7 +124,7 @@ final class ReportSession implements AutoCloseable {
 
     private void establishBaseline(long now, LongSupplier clock) {
         if (round == null && now - retryAt >= 0) {
-            round = lane.start(now, clock, true, false, network);
+            round = lane.start(now, clock, SamplingLane.Mode.BASELINE, false, network);
         }
         if (round == null) {
             return;
@@ -141,6 +142,7 @@ final class ReportSession implements AutoCloseable {
 
     private void coreInterval(long finished) {
         coreReadyAt = finished + PERIOD;
+        cpuReadyAt = coreReadyAt;
         // 首轮等待完整区间。已有独立路在采样时，重建基准只限制核心路。
         if (!cadenceStarted || (!disk && !tcp)) {
             nextSample = coreReadyAt;
@@ -151,6 +153,7 @@ final class ReportSession implements AutoCloseable {
     private final class Batch {
         final long start;
         final boolean coreDue;
+        final boolean waitingForCpu;
         final Instant time = Instant.now();
         private SamplingLane.Round<SamplingLane.Result> core;
         private SamplingLane.Round<DiskSampler.Sample> volume;
@@ -158,7 +161,9 @@ final class ReportSession implements AutoCloseable {
 
         Batch(long start, LongSupplier clock) {
             this.start = start;
-            coreDue = !baseline && start - coreReadyAt >= 0;
+            boolean ready = !baseline && start - coreReadyAt >= 0;
+            waitingForCpu = ready && start - cpuReadyAt < 0;
+            coreDue = ready && (!waitingForCpu || memory || network);
             try {
                 launch(start, clock);
             } catch (RuntimeException | Error failure) {
@@ -169,7 +174,8 @@ final class ReportSession implements AutoCloseable {
 
         private void launch(long start, LongSupplier clock) {
             if (coreDue) {
-                core = lane.start(start, clock, false, memory, network);
+                var mode = waitingForCpu ? SamplingLane.Mode.WAIT_CPU : SamplingLane.Mode.REGULAR;
+                core = lane.start(start, clock, mode, memory, network);
             }
             volume = disk ? lane.disk(start, clock) : null;
             connections = tcp ? lane.tcp(start, clock) : null;
@@ -189,12 +195,18 @@ final class ReportSession implements AutoCloseable {
                 baseline = true;
                 retryAt = now;
             } else if (result != null && result.cpu() == CpuSampler.Missing.BASELINE) {
-                coreInterval(core.finished);
+                // 仅 CPU 首次重新取得计数，其他项仍按原时隙采样。
+                cpuReadyAt = core.finished + PERIOD;
+                if (!memory && !network && !disk && !tcp) {
+                    nextSample = cpuReadyAt;
+                }
             }
             var capacity = volume == null ? null : volume.timely();
             var count = connections == null ? null : connections.timely();
             cancel();
-            return new HostSample(result == null ? CpuSampler.Missing.READ_FAILED : result.cpu(),
+            var cpu = waitingForCpu ? CpuSampler.Missing.INVALID_INTERVAL
+                    : result == null ? CpuSampler.Missing.READ_FAILED : result.cpu();
+            return new HostSample(cpu,
                     !memory ? null : result == null ? MemorySampler.Missing.READ_FAILED : result.memory(),
                     !disk ? null : capacity == null ? DiskSampler.Missing.READ_FAILED : capacity,
                     !network ? null : result == null ? SamplingLane.NO_RATES : result.network(),
@@ -287,7 +299,7 @@ final class ReportSession implements AutoCloseable {
             long start = now.getAsLong();
             retryAt = start;
             nextSample = start + PERIOD;
-            round = lane.start(start, now, true, false, network);
+            round = lane.start(start, now, SamplingLane.Mode.BASELINE, false, network);
         }
     }
 }
