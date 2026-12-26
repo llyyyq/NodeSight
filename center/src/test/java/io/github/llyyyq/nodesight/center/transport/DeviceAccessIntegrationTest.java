@@ -293,7 +293,7 @@ class DeviceAccessIntegrationTest {
                     """);
             try {
                 connection.sendHeartbeat();
-                connection.peer().expectClosed();
+                connection.peer().expectClosed(1011);
                 assertEquals(HeartbeatStatus.WAITING_FOR_HEARTBEAT, registry.devices().getFirst().heartbeatStatus());
             } finally {
                 sql.execute("DROP TRIGGER reject_heartbeat");
@@ -395,7 +395,7 @@ class DeviceAccessIntegrationTest {
                     case 7 -> point.withObject("/metrics").put("cpuPercent", "0");
                 }
                 c.peer.send(point.toString());
-                c.peer.expectClosed();
+                c.peer.expectClosed(1008);
             }
         }
     }
@@ -422,7 +422,7 @@ class DeviceAccessIntegrationTest {
                 c.heartbeat("ACTIVE");
                 var next = network.connect(device);
                 next.heartbeat("ACTIVE");
-                c.peer.expectClosed();
+                c.peer.expectClosed(1008);
                 sql.execute("ROLLBACK");
                 next.peer.send(metric(next).toString());
                 assertEquals("ACCEPTED", next.peer.read().path("status").asText());

@@ -16,6 +16,7 @@ import org.eclipse.jetty.websocket.api.Callback;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -57,7 +58,7 @@ final class DeviceRoutes {
             ws.onConnect(this::connect);
             ws.onMessage(this::message);
             ws.onBinaryMessage(ctx -> close(ctx, 1003, "Text required"));
-            ws.onError(ctx -> close(ctx, 1011, "Connection failed"));
+            ws.onError(this::internalError);
             ws.onClose(this::disconnect);
         });
     }
@@ -107,11 +108,15 @@ final class DeviceRoutes {
             }
             try {
                 ctx.session.sendText(next.text(), Callback.from(() -> {
-                    next.sent().run();
-                    sendNext(ctx);
-                }, failure -> reject(ctx)));
+                    try {
+                        next.sent().run();
+                        sendNext(ctx);
+                    } catch (RuntimeException failure) {
+                        internalError(ctx);
+                    }
+                }, failure -> internalError(ctx)));
             } catch (RuntimeException failure) {
-                reject(ctx);
+                internalError(ctx);
             }
         }
 
@@ -166,7 +171,7 @@ final class DeviceRoutes {
             }
         }
 
-        synchronized Session detach() {
+        private Session detach() {
             closed = true;
             control.clear();
             metrics.clear();
@@ -186,13 +191,27 @@ final class DeviceRoutes {
         }
     }
 
-    private void disconnect(WsContext ctx) {
+    // 关闭回调、发送失败和工作线程可能同时结束连接。仅首个调用者清理并决定关闭码。
+    private boolean disconnect(WsContext ctx) {
         Connection connection = ctx.attribute(HANDLE);
-        Session original = connection.session;
-        if (original != null) {
-            access.stopMetrics(original);
+        Session original;
+        Session detached;
+        synchronized (connection) {
+            if (connection.closed) {
+                return false;
+            }
+            original = connection.session;
+            detached = connection.detach();
         }
-        disconnect(connection.detach());
+        if (original != null) {
+            try {
+                access.stopMetrics(original);
+            } catch (RuntimeException failure) {
+                LOG.log(System.Logger.Level.WARNING, "Metric shutdown failed");
+            }
+        }
+        disconnect(detached);
+        return true;
     }
 
     private void disconnect(Session session) {
@@ -325,7 +344,7 @@ final class DeviceRoutes {
             connection.send(ctx, JSON.writeValueAsString(Map.of("type", "connected", "deviceId", session.deviceId(),
                     "sessionId", session.sessionId())), true, () -> {});
         } catch (IOException | RuntimeException failure) {
-            reject(ctx);
+            internalError(ctx);
         }
     }
 
@@ -343,7 +362,13 @@ final class DeviceRoutes {
                 return;
             }
             if ("metric.sample".equals(body.path("type").textValue())) {
-                var point = parseMetric(session, body, receivedAt);
+                CpuSample point;
+                try {
+                    point = parseMetric(session, body, receivedAt);
+                } catch (IllegalArgumentException | DateTimeException invalid) {
+                    reject(ctx);
+                    return;
+                }
                 if (!connection.replies.tryAcquire()) {
                     close(ctx, 1011, "Write stalled");
                     return;
@@ -352,17 +377,20 @@ final class DeviceRoutes {
                     if (connection.session != session) {
                         return;
                     }
+                    if (failure != null) {
+                        internalError(ctx);
+                        return;
+                    }
                     if (result == DeviceAccess.MetricResult.REJECTED) {
                         reject(ctx);
                         return;
                     }
                     try {
-                        var status = failure == null ? result : DeviceAccess.MetricResult.STORAGE_ERROR;
                         var ack = Map.of("type", "metricAck", "sessionId", session.sessionId(),
-                                "sequence", point.sequence(), "status", status);
+                                "sequence", point.sequence(), "status", result);
                         connection.send(ctx, JSON.writeValueAsString(ack), false, connection.replies::release);
-                    } catch (IOException error) {
-                        reject(ctx);
+                    } catch (IOException | RuntimeException error) {
+                        internalError(ctx);
                     }
                 });
             } else if (body.size() == 3 && "heartbeat".equals(body.path("type").textValue())) {
@@ -372,8 +400,10 @@ final class DeviceRoutes {
             }
         } catch (RejectedExecutionException full) {
             busy(ctx);
-        } catch (IOException | RuntimeException failure) {
+        } catch (IOException invalid) {
             reject(ctx);
+        } catch (RuntimeException failure) {
+            internalError(ctx);
         }
     }
 
@@ -433,8 +463,12 @@ final class DeviceRoutes {
                 }
             });
         } catch (IOException | RuntimeException failure) {
-            reject(ctx);
+            internalError(ctx);
         }
+    }
+
+    private void internalError(WsContext ctx) {
+        close(ctx, 1011, "Connection failed");
     }
 
     private void busy(WsContext ctx) {
@@ -446,8 +480,9 @@ final class DeviceRoutes {
     }
 
     private void close(WsContext ctx, int code, String reason) {
-        disconnect(ctx);
-        ctx.closeSession(code, reason);
+        if (disconnect(ctx)) {
+            ctx.closeSession(code, reason);
+        }
     }
 
     // 仅监听回环地址，每个入口共用一份计数，避免按未认证身份分配内存。

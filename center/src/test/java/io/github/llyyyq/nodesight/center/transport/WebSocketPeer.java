@@ -66,6 +66,11 @@ final class WebSocketPeer implements WebSocket.Listener {
         assertEquals(1013, closeCode);
     }
 
+    void expectClosed(int code) throws Exception {
+        expectClosed();
+        assertEquals(code, closeCode);
+    }
+
     void expectClosed() throws Exception {
         assertEquals("closed", events.poll(5, TimeUnit.SECONDS));
     }

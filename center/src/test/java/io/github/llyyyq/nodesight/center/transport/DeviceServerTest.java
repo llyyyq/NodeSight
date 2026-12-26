@@ -3,6 +3,7 @@ package io.github.llyyyq.nodesight.center.transport;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess;
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
+import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -159,7 +160,7 @@ class DeviceServerTest {
     void d04DeniesCredentialRevokedDuringHandshake() throws Exception {
         access.denyConnect = true;
         var peer = open();
-        peer.expectClosed();
+        peer.expectClosed(1008);
         assertEquals(1, access.checks);
         assertNull(access.current);
     }
@@ -171,7 +172,7 @@ class DeviceServerTest {
         Runnable closeFirst = access.close;
         var second = connected();
         closeFirst.run();
-        first.expectClosed();
+        first.expectClosed(1008);
         assertSame(original, access.disconnected.poll(5, TimeUnit.SECONDS));
         second.send(heartbeat(access.current));
         assertEquals("ACTIVE", second.read().path("state").asText());
@@ -184,7 +185,7 @@ class DeviceServerTest {
         var original = access.current;
         var second = connected();
         first.send(heartbeat(original));
-        first.expectClosed();
+        first.expectClosed(1008);
         assertSame(original, access.beats.poll());
         second.send(heartbeat(access.current));
         assertEquals("heartbeatAck", second.read().path("type").asText());
@@ -198,7 +199,57 @@ class DeviceServerTest {
         assertEquals(JSON.readTree("{\"type\":\"heartbeatAck\",\"state\":\"PAUSED\"}"), peer.read());
         access.state = DeviceAccess.State.REVOKED;
         peer.send(heartbeat(access.current));
-        peer.expectClosed();
+        peer.expectClosed(1008);
+    }
+
+    @Test
+    void d03InternalFailureDisconnectsOnceAndAllowsReconnect() throws Exception {
+        var peer = connected();
+        var original = access.current;
+        access.onHeartbeat = () -> { throw new IllegalArgumentException("internal"); };
+        peer.send(heartbeat(original));
+        peer.expectClosed(1011);
+        assertSame(original, access.disconnected.poll(5, TimeUnit.SECONDS));
+        access.close.run();
+        access.onHeartbeat = () -> {};
+        var replacement = connected();
+        replacement.send(heartbeat(access.current));
+        assertEquals("heartbeatAck", replacement.read().path("type").asText());
+        assertTrue(access.disconnected.isEmpty());
+    }
+
+    @Test
+    void d03MetricFailuresAreTemporaryForBothDispatchAndCompletion() throws Exception {
+        for (boolean async : List.of(false, true)) {
+            var peer = connected();
+            var session = access.current;
+            var completion = new CompletableFuture<DeviceAccess.MetricResult>();
+            access.metricReply = async ? completion : null;
+            peer.send("""
+                    {"type":"metric.sample","version":1,"deviceId":"device","sessionId":"%s","sequence":1,
+                     "sampledAt":"2026-01-01T00:00:00Z","metrics":{"cpuPercent":0}}
+                    """.formatted(session.sessionId()));
+            assertSame(session, access.metrics.poll(5, TimeUnit.SECONDS));
+            if (async) {
+                completion.completeExceptionally(new IllegalStateException());
+            }
+            peer.expectClosed(1011);
+            assertSame(session, access.disconnected.poll(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void d03PolicyCloseWinsOverSubsequentWorkerFailure() throws Exception {
+        var peer = connected();
+        var original = access.current;
+        access.onHeartbeat = () -> {
+            access.close.run();
+            throw new IllegalStateException();
+        };
+        peer.send(heartbeat(original));
+        peer.expectClosed(1008);
+        assertSame(original, access.disconnected.poll(5, TimeUnit.SECONDS));
+        assertTrue(access.disconnected.isEmpty());
     }
 
     @Test
@@ -215,7 +266,11 @@ class DeviceServerTest {
                 case "duplicate" -> peer.send(valid.replace("}", ",\"type\":\"heartbeat\"}"));
                 case "type" -> peer.send(valid.replace("heartbeat", "metrics"));
             }
-            peer.expectClosed();
+            if ("oversized".equals(value)) {
+                peer.expectClosed();
+            } else {
+                peer.expectClosed("binary".equals(value) ? 1003 : 1008);
+            }
             assertTrue(access.beats.isEmpty());
         }
     }
@@ -450,6 +505,18 @@ class DeviceServerTest {
         volatile List<String> capabilities;
         volatile State state = State.ACTIVE;
         volatile Session current;
+        final BlockingQueue<Session> metrics = new LinkedBlockingQueue<>();
+        volatile CompletableFuture<MetricResult> metricReply;
+
+        @Override
+        public CompletableFuture<MetricResult> metric(Session session, CpuSample sample, long nanos) {
+            metrics.add(session);
+            if (metricReply == null) {
+                throw new IllegalArgumentException();
+            }
+            return metricReply;
+        }
+
         volatile Runnable close;
         volatile boolean fail;
         volatile boolean denyConnect;
