@@ -56,7 +56,7 @@ class PackagedCpuTest {
                 String history = "history " + id + " 15";
                 assertFalse(center.command(history).contains("error invalid command"),
                         "HTTPS binding and first WSS heartbeat passed, center lacks history");
-                center.await("list", PackagedCpuTest::fresh, "first CPU");
+                center.await("list", rows -> fresh(rows, id), "first CPU");
                 center.await(history, PackagedCpuTest::sample, "CPU history");
                 center.change("pause", id);
                 var paused = history(center.command(history));
@@ -69,13 +69,13 @@ class PackagedCpuTest {
                 }
                 center.change("resume", id);
                 center.await(history, rows -> history(rows).size() > paused.size(), "new CPU after resume");
-                center.await("list", PackagedCpuTest::fresh, "fresh after resume");
+                center.await("list", rows -> fresh(rows, id), "fresh after resume");
                 beforeRestart = history(center.command(history));
                 center.quit();
             }
             try (var center = new Center(port)) {
                 assertTrue(port == Binding.target(center.line()).getPort());
-                center.await("list", row -> row.contains(id) && row.contains("ONLINE") && fresh(row), "reconnect");
+                center.await("list", rows -> fresh(rows, id), "reconnect");
                 center.await("history " + id + " 15", rows -> restarted(beforeRestart, history(rows)),
                         "retained history and new session gap");
                 center.change("revoke", id);
@@ -125,7 +125,7 @@ class PackagedCpuTest {
             Process agent = runAgent();
             try {
                 String query = "history " + id + " 15";
-                center.await("list", PackagedCpuTest::fresh, "first CPU");
+                center.await("list", rows -> fresh(rows, id), "first CPU");
                 center.change("pause", id);
                 var baseline = history(center.command(query));
                 assertEquals(1, baseline.size());
@@ -194,7 +194,7 @@ class PackagedCpuTest {
                     sql.execute("DROP TRIGGER fail_first");
                     assertFalse(agent.waitFor(2, TimeUnit.SECONDS),
                             "First heartbeat write failed, stayed offline, but agent exited instead of retrying");
-                    center.await("list", row -> row.contains("ONLINE") && fresh(row), "automatic recovery");
+                    center.await("list", rows -> fresh(rows, id), "automatic recovery");
                     assertTrue(agent.isAlive());
                     center.change("revoke", id);
                     assertTrue(agent.waitFor(12, TimeUnit.SECONDS));
@@ -404,8 +404,46 @@ class PackagedCpuTest {
         }
     }
 
-    private static boolean fresh(String rows) {
-        return rows.contains("FRESH") && sample(rows);
+    @Test
+    void cpuEvidence() {
+        String time = "2026-01-01T00:00:00Z";
+        String row = "deviceId=a state=ACTIVE heartbeatStatus=ONLINE metricStatus=FRESH cpuPercent=0"
+                + " lastHeartbeatAt=" + time + " lastMetricAt=" + time;
+        String other = row.replace("deviceId=a", "deviceId=ab");
+        String stale = row.replace("FRESH", "STALE");
+        assertTrue(fresh(other + "\n" + row, "a"));
+        assertTrue(fresh(row.replace("Percent=0", "Percent=100.0"), "a"));
+        assertAll(
+                () -> assertFalse(fresh(stale + " memoryStatus=FRESH", "a")),
+                () -> assertFalse(fresh(stale + "\n" + other, "a")),
+                () -> assertFalse(fresh(other, "a")),
+                () -> assertFalse(fresh(row.replace(" cpuPercent", "\ncpuPercent"), "a")));
+        for (String bad : new String[]{"PAUSED", "INACTIVE"}) {
+            assertFalse(fresh(row.replace("ACTIVE", bad), "a"));
+        }
+        assertFalse(fresh(row.replace(" cpuPercent=0", "") + " alias=test cpuPercent=0", "a"));
+        assertFalse(fresh(row.replace("ONLINE", "OFFLINE"), "a"));
+        assertFalse(fresh(row.replace("FRESH", "NOT_FRESH"), "a"));
+        for (String field : new String[]{"", "cpu=0", "cpuPercent=-", "cpuPercent=-1", "cpuPercent=101",
+                "cpuPercent=NaN", "cpuPercent=Infinity", "cpuPercent=1x", "othercpuPercent=0"}) {
+            assertFalse(fresh(row.replace("cpuPercent=0", field), "a"));
+        }
+        for (String name : new String[]{"lastHeartbeatAt", "lastMetricAt"}) {
+            assertFalse(fresh(row.replace(name + "=" + time, name + "=-"), "a"));
+        }
+    }
+
+    private static boolean fresh(String rows, String id) {
+        return rows.lines().map(row -> row.split(" alias=", 2)[0])
+                .anyMatch(row -> id.equals(value(row, "deviceId"))
+                        && "ACTIVE".equals(value(row, "state")) && "ONLINE".equals(value(row, "heartbeatStatus"))
+                        && "FRESH".equals(value(row, "metricStatus"))
+                        && timestamp(row, "lastHeartbeatAt") && timestamp(row, "lastMetricAt")
+                        && validCpu(value(row, "cpuPercent")));
+    }
+
+    private static boolean validCpu(String text) {
+        return text.matches("[0-9]+(?:\\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?") && Double.parseDouble(text) <= 100;
     }
 
     private static boolean sample(String rows) {
