@@ -1,0 +1,57 @@
+package io.github.llyyyq.nodesight.agent.core;
+
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+
+final class Protocol {
+    static final ObjectMapper JSON = new ObjectMapper()
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
+    static void require(boolean condition) throws IOException {
+        if (!condition) {
+            throw new IOException("Invalid agent message");
+        }
+    }
+
+    static JsonNode parse(String text) throws IOException {
+        require(text.getBytes(StandardCharsets.UTF_8).length <= 4096);
+        var node = JSON.readTree(text);
+        var version = node.get("version");
+        require(node.isObject() && (version == null || version.isInt() && version.intValue() == 1));
+        return node;
+    }
+
+    static String field(JsonNode node, String name) throws IOException {
+        String value = node.path(name).textValue();
+        require(value != null && !value.isBlank());
+        return value;
+    }
+
+    static JsonNode metric(String id, String session, long sequence, Instant time, CpuSampler.Sample sample) {
+        var node = JSON.createObjectNode().put("version", 1).put("type", "metric.sample")
+                .put("deviceId", id).put("sessionId", session).put("sequence", sequence)
+                .put("sampledAt", time.toString());
+        var metrics = node.putObject("metrics");
+        switch (sample) {
+            case CpuSampler.Value(double value) -> {
+                if (!(value >= 0 && value <= 100)) {
+                    throw new IllegalArgumentException();
+                }
+                metrics.put("cpuPercent", value);
+            }
+            case CpuSampler.Missing reason -> node.putObject("missingReasons").put("cpuPercent", switch (reason) {
+                case BASELINE, INVALID_INTERVAL -> "NO_INTERVAL";
+                case DENIED -> "PERMISSION_DENIED";
+                case UNSUPPORTED, READ_FAILED -> "UNAVAILABLE";
+            });
+        }
+        return node;
+    }
+}
