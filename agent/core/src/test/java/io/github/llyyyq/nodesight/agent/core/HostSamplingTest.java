@@ -22,9 +22,15 @@ class HostSamplingTest {
     private long diskDuration;
     private int diskReads;
     private boolean diskFailure;
+    private boolean cpuFailure;
     private final NetworkSampler.Identity card = new NetworkSampler.Identity() {};
     private final SamplingLane lane = new SamplingLane(
-            new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, reads)),
+            new CpuSampler(() -> {
+                if (cpuFailure) {
+                    throw new java.io.IOException();
+                }
+                return new CpuSampler.Counters(1, ++reads, reads);
+            }),
             new MemorySampler(() -> new MemorySampler.Value(10, 0)),
             NetworkSampler.reopen(card, () -> new NetworkSampler.Reading(card,
                     new NetworkSampler.Octets(10), new NetworkSampler.Octets(20))),
@@ -55,6 +61,75 @@ class HostSamplingTest {
     private String at(ReportSession c, long ms) throws Exception {
         now = ms * 1_000_000;
         return c.next(() -> now);
+    }
+
+    @Test
+    void repeatedCoreRebuildKeepsAuxiliaryCadence() throws Exception {
+        var c = open(all, all);
+        core.remove().run();
+        for (int cycle = 0; cycle < 2; cycle++) {
+            long base = cycle * 10000L;
+            assertNull(at(c, base + 5000));
+            disk.remove().run();
+            tcp.remove().run();
+            var expired = parse(at(c, base + 6500));
+            assertEquals(2 * cycle + 1, expired.path("sequence").asInt());
+            assertEquals(42, expired.at("/metrics/diskTotalBytes").asLong());
+            assertEquals(2, expired.at("/metrics/tcpEstablished").asInt());
+            now = (base + 9800) * 1_000_000;
+            core.remove().run();
+            assertNull(at(c, base + 9800));
+            now = (base + 9900) * 1_000_000;
+            core.remove().run();
+            assertNull(at(c, base + 9900));
+            assertEquals("heartbeat", field(parse(at(c, base + 10000)), "type"));
+            assertTrue(disk.isEmpty() && tcp.isEmpty());
+            c.receive(ACTIVE, () -> now);
+            assertNull(at(c, base + 10000));
+            assertEquals(1, disk.size(), "disk at heartbeat boundary");
+            assertEquals(1, tcp.size());
+            assertTrue(core.isEmpty());
+            disk.remove().run();
+            tcp.remove().run();
+            var frame = parse(at(c, base + 10000));
+            assertEquals(2 * cycle + 2, frame.path("sequence").asInt());
+            assertEquals(42, frame.at("/metrics/diskTotalBytes").asLong());
+            assertEquals(2, frame.at("/metrics/tcpEstablished").asInt());
+            assertEquals("UNAVAILABLE", frame.at("/missingReasons/cpuPercent").asText());
+            assertNull(at(c, base + 14900));
+            assertTrue(core.isEmpty() && disk.isEmpty() && tcp.isEmpty());
+        }
+        assertNull(at(c, 25000));
+        core.remove().run();
+        disk.remove().run();
+        tcp.remove().run();
+        var recovered = parse(at(c, 25000));
+        assertEquals(5, recovered.path("sequence").asInt());
+        assertEquals(8, recovered.required("metrics").size());
+    }
+
+    @Test
+    void cpuBaselineAfterFailureDoesNotMoveDiskTick() throws Exception {
+        var c = open(List.of("cpu", "disk"), all);
+        core.remove().run();
+        cpuFailure = true;
+        assertNull(at(c, 5000));
+        core.remove().run();
+        disk.remove().run();
+        assertEquals("UNAVAILABLE", parse(at(c, 5000)).at("/missingReasons/cpuPercent").asText());
+        cpuFailure = false;
+        assertEquals("heartbeat", field(parse(at(c, 10000)), "type"));
+        c.receive(ACTIVE, () -> now);
+        assertNull(at(c, 10000));
+        disk.remove().run();
+        now = 10_900_000_000L;
+        core.remove().run();
+        assertEquals("NO_INTERVAL", parse(at(c, 10900)).at("/missingReasons/cpuPercent").asText());
+        assertNull(at(c, 15000));
+        assertEquals(1, disk.size());
+        assertTrue(core.isEmpty());
+        disk.remove().run();
+        assertEquals(42, parse(at(c, 15000)).at("/metrics/diskTotalBytes").asLong());
     }
 
     @Test
@@ -198,6 +273,40 @@ class HostSamplingTest {
         var frame = parse(text);
         assertEquals(6, frame.required("metrics").size());
         assertEquals("UNAVAILABLE", frame.at("/missingReasons/disk").asText());
+    }
+
+    @Test
+    void synchronousRejectionAfterReentryPreservesNewSlot() {
+        var rejected = new RejectedExecutionException();
+        class ReentrantExecutor implements java.util.concurrent.Executor {
+            final SamplingLane worker = new SamplingLane(
+                    new CpuSampler(() -> new CpuSampler.Counters(1, ++reads, reads)), null, this);
+            boolean nested;
+
+            @Override
+            public void execute(Runnable task) {
+                if (nested) {
+                    core.add(task);
+                    return;
+                }
+                task.run();
+                assertFalse(worker.busy());
+                nested = true;
+                assertNotNull(worker.start(now, () -> now, false, false));
+                assertTrue(worker.busy());
+                throw rejected;
+            }
+        }
+        var worker = new ReentrantExecutor().worker;
+        assertSame(rejected, assertThrows(RejectedExecutionException.class,
+                () -> worker.start(now, () -> now, true, false)));
+        assertTrue(worker.busy());
+        assertNull(worker.start(now, () -> now, true, false));
+        assertEquals(1, core.size());
+        assertEquals(1, reads);
+        core.remove().run();
+        assertEquals(2, reads);
+        assertFalse(worker.busy());
     }
 
     @Test
