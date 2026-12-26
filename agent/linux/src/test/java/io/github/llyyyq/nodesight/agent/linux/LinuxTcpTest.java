@@ -27,9 +27,47 @@ class LinuxTcpTest {
         assertEquals(new Value(300), parse(HEADER + ROW.repeat(300), false));
         assertEquals(new Value(1), parse(HEADER + ROW + ROW.replace(" 01 ", " 08 ")
                 + ROW.replace(" 01 ", " 0A "), false));
-        String v6 = HEADER.replace("rem_address", "remote_address")
-                + ROW.replace("00000000:0000 ", "0".repeat(32) + ":0000 ");
-        assertEquals(new Value(1), parse(v6, true));
+        assertEquals(new Value(1), table(true, ROW));
+    }
+
+    private Family table(boolean v6, String rows) throws Exception {
+        if (!v6) {
+            return parse(HEADER + rows, false);
+        }
+        return parse(HEADER.replace("rem_address", "remote_address")
+                + rows.replace("00000000:0000 ", "0".repeat(32) + ":0000 "), true);
+    }
+
+    @Test
+    void d02CorruptRequiredColumnsInvalidateWholeTable() throws Exception {
+        String[] fields = ROW.strip().split(" ");
+        String[][] invalid = {
+                {"garbage", "0000000000000000", "0000000:00000000", "00000000:0000000",
+                        "00000000:00000000:00000000", "00000000:0000000G"},
+                {"xx:00000000", "05:00000000", "0:00000000", "00:0000000", "01:0000000X", "00::00000000"},
+                {"z0000000", "0000000", "00000000:"},
+                {"-1", "uid"}, {"1.2", "?"}, {"12Z", "-"}
+        };
+        for (boolean v6 : new boolean[]{false, true}) {
+            for (int i = 0; i < invalid.length; i++) {
+                for (String bad : invalid[i]) {
+                    String[] row = fields.clone();
+                    row[i + 4] = bad;
+                    assertEquals(Missing.INVALID_DATA, table(v6, ROW + String.join(" ", row) + "\n"),
+                            "Invalid required column " + (i + 5));
+                }
+            }
+        }
+    }
+
+    @Test
+    void d02BothLayoutsAcceptTimeWaitListenerAndWideFields() throws Exception {
+        String prefix = ROW.substring(0, ROW.indexOf(" 01 "));
+        String rows = prefix + " 06 00000000:00000000 03:000000FA 00000000 0 0 0 3 0\n"
+                + prefix + " 0A 00000000:00000001 00:00000000 00000000 100001 0 123456789 2 0 100 0 0 10 -1  \n"
+                + prefix + " 01 ffffffff:80000000 04:100000000 0000000a 4294967295 0 18446744073709551615\n";
+        assertEquals(new Value(1), table(false, rows));
+        assertEquals(new Value(1), table(true, rows));
     }
 
     @Test

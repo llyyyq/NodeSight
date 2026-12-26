@@ -88,7 +88,7 @@ public final class LinuxTcp {
         private int width;
         private int state;
         private int count;
-        private boolean colon;
+        private int colon = -1;
 
         Row(int digits) {
             this.digits = digits;
@@ -105,7 +105,7 @@ public final class LinuxTcp {
                     }
                     field++;
                     width = 0;
-                    colon = false;
+                    colon = -1;
                 }
                 if (c == '\n') {
                     if (header ? field != COLUMNS.length : field < 10) {
@@ -132,11 +132,11 @@ public final class LinuxTcp {
             }
             return switch (field) {
                 case 0 -> {
-                    if (c == ':' && index > 0 && !colon) {
-                        colon = true;
+                    if (c == ':' && index > 0 && colon < 0) {
+                        colon = index;
                         yield true;
                     }
-                    yield !colon && c >= '0' && c <= '9';
+                    yield colon < 0 && c >= '0' && c <= '9';
                 }
                 case 1, 2 -> index == digits ? c == ':' : Character.digit(c, 16) >= 0;
                 case 3 -> {
@@ -144,6 +144,19 @@ public final class LinuxTcp {
                     state = 16 * state + value;
                     yield index < 2 && value >= 0;
                 }
+                case 4, 5 -> {
+                    if (c == ':' && colon < 0) {
+                        colon = index;
+                        yield true;
+                    }
+                    // timer_active 只有 00–04，冒号后的时钟计数可以超过八位。
+                    if (field == 5 && colon < 0) {
+                        yield index == 0 ? c == '0' : index == 1 && c >= '0' && c <= '4';
+                    }
+                    yield Character.digit(c, 16) >= 0;
+                }
+                case 6 -> Character.digit(c, 16) >= 0;
+                case 7, 8, 9 -> c >= '0' && c <= '9';
                 default -> true;
             };
         }
@@ -157,9 +170,12 @@ public final class LinuxTcp {
                 return width == label().length();
             }
             return switch (field) {
-                case 0 -> colon;
+                case 0 -> colon > 0;
                 case 1, 2 -> width == digits + 5;
                 case 3 -> width == 2 && state >= 1 && state <= 12;
+                case 4 -> colon >= 8 && width - colon - 1 >= 8;
+                case 5 -> colon == 2 && width - colon - 1 >= 8;
+                case 6 -> width >= 8;
                 default -> true;
             };
         }
