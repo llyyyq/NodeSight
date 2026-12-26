@@ -9,6 +9,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.net.http.HttpClient;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -359,6 +360,54 @@ class MemoryIntegrationTest {
                 }
                 reject(c, point);
             }
+        }
+    }
+
+    private String raw(Connection c) throws Exception {
+        return Files.readString(Path.of("../contracts/examples/metric-v2-full.json"))
+                .replace("demo-device-01", c.deviceId()).replace("demo-session-01", c.sessionId().toString());
+    }
+
+    @Test
+    void d01RawOutOfRangeNumbersNeverCommit() throws Exception {
+        var device = network.bind(registry.issue("bounds").code(), List.of("cpu", "memory", "disk", "network", "tcp"));
+        for (String replacement : List.of(
+                "networkRxBytesPerSec\": -1e-400", "networkTxBytesPerSec\": -1e-400",
+                "networkRxBytesPerSec\": 1e-400", "networkTxBytesPerSec\": 1e-400",
+                "cpuPercent\": -1e-400", "cpuPercent\": 1e-400", "cpuPercent\": 100.0000000000000000001",
+                "networkRxBytesPerSec\": 1e309", "networkTxBytesPerSec\": 1e2147483647",
+                "cpuPercent\": 1e-2147483647", "cpuPercent\": 1e999999999999999999999",
+                "tcpEstablished\": 0.0", "diskTotalBytes\": 1e3", "cpuPercent\": 1, \"cpuPercent\": 2")) {
+            try (var c = network.connect(device)) {
+                c.heartbeat("ACTIVE");
+                var key = replacement.substring(0, replacement.indexOf('"'));
+                var frame = raw(c).replaceFirst(key + "\": [0-9.]+", replacement);
+                assertTrue(frame.contains(replacement));
+                c.peer().send(frame);
+                c.peer().expectClosed(1008);
+                assertTrue(registry.history(c.deviceId(), 15).isEmpty());
+                assertNull(registry.metricHealth().committedAt());
+                assertEquals(0, registry.metricHealth().count());
+                assertEquals("MISSING", registry.cpu(c.deviceId()).status());
+            }
+        }
+    }
+
+    @Test
+    void d01RawZeroScientificAndSubnormalNumbersRemainValid() throws Exception {
+        try (var c = open("cpu", "memory", "disk", "network", "tcp")) {
+            var original = raw(c).replace("42.5", "1e2").replace("12.25", "5e-324");
+            for (var zero : List.of("0", "-0", "-0.0", "-0e-400")) {
+                c.peer().send(original.replace("networkRxBytesPerSec\": 0",
+                        "networkRxBytesPerSec\": " + zero + ", \"future\": 1e-400"));
+                assertEquals(zero.equals("0") ? "ACCEPTED" : "DUPLICATE", c.peer().read().path("status").asText());
+            }
+            var row = registry.history(c.deviceId(), 15).getFirst();
+            assertEquals(100d, row.cpuPercent());
+            assertEquals(0d, row.host().network().rx().bytesPerSec());
+            assertEquals(Double.MIN_VALUE, row.host().network().tx().bytesPerSec());
+            c.peer().send(original + "{}");
+            c.peer().expectClosed(1008);
         }
     }
 }
