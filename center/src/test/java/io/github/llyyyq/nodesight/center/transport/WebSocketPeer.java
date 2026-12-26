@@ -57,7 +57,7 @@ final class WebSocketPeer implements WebSocket.Listener {
     JsonNode read() throws Exception {
         String message = events.poll(5, TimeUnit.SECONDS);
         assertNotNull(message);
-        org.junit.jupiter.api.Assertions.assertNotEquals("closed", message, "expected JSON before close");
+        org.junit.jupiter.api.Assertions.assertNotEquals("closed", message, "expected JSON before close " + closeCode);
         return JSON.readTree(message);
     }
 

@@ -463,4 +463,62 @@ class MemoryIntegrationTest {
             c.peer().expectClosed(1008);
         }
     }
+
+    @Test
+    void d01RawUnknownNumbersDoNotAffectIdentity() throws Exception {
+        try (var c = open("cpu", "memory", "disk", "network", "tcp")) {
+            var original = raw(c).replace("cpuPercent", "cpu\\u0050ercent");
+            var huge = "1e999999999999999999999";
+            var nested = "[{\"metrics\":{\"cpuPercent\":" + huge + "},\"networkRxBytesPerSec\":-1}]";
+            c.peer().send(original.replace("\"metrics\": {", "\"metrics\": {\"future\":" + huge + ","));
+            var accepted = c.peer().read();
+            assertEquals("ACCEPTED", accepted.path("status").asText());
+            assertEquals(4, accepted.size());
+            var before = registry.history(c.deviceId(), 15);
+            for (var extension : List.of(nested, "")) {
+                c.peer().send(extension.isEmpty() ? original : original.replace("\"metrics\": {",
+                        "\"metrics\": {\"future\":" + extension + ","));
+                var ack = c.peer().read();
+                assertEquals("DUPLICATE", ack.path("status").asText());
+                assertEquals(4, ack.size());
+                assertEquals(before, registry.history(c.deviceId(), 15));
+            }
+            var rows = registry.history(c.deviceId(), 15);
+            assertEquals(1, rows.size());
+            assertEquals(42.5, rows.getFirst().cpuPercent());
+        }
+    }
+
+    @Test
+    void d01RawZeroIgnoresExponentMagnitude() throws Exception {
+        try (var c = open("cpu", "memory", "disk", "network", "tcp")) {
+            for (var zero : List.of("0e999999999999999999999", "-0e-999999999999999999999", "0")) {
+                c.peer().send(raw(c).replace("42.5", zero).replace("12.25", zero)
+                        .replace("networkRxBytesPerSec\": 0", "networkRxBytesPerSec\": " + zero));
+                assertEquals(zero.startsWith("0e") ? "ACCEPTED" : "DUPLICATE", c.peer().read().path("status").asText());
+            }
+            var rows = registry.history(c.deviceId(), 15);
+            assertEquals(1, rows.size());
+            var row = rows.getFirst();
+            assertEquals(0d, row.cpuPercent());
+            assertEquals(0d, row.host().network().rx().bytesPerSec());
+            assertEquals(0d, row.host().network().tx().bytesPerSec());
+        }
+    }
+
+    @Test
+    void d01RawMalformedAndMisplacedNumbersAreRejected() throws Exception {
+        for (var field : List.of("\"future\":{\"x\":1,\"x\":2}", "\"future\":1e+",
+                "\"future\":01", "\"tcpEstablished\":0e0", "\"cpu\\u0050ercent\":1e-999999999999999999999")) {
+            try (var c = open("cpu", "memory", "disk", "network", "tcp")) {
+                var frame = raw(c).replace("\"tcpEstablished\": 0", field);
+                if (field.startsWith("\"cpu")) {
+                    frame = frame.replace("\"cpuPercent\": 42.5,", "");
+                }
+                c.peer().send(frame);
+                c.peer().expectClosed(1008);
+                assertTrue(registry.history(c.deviceId(), 15).isEmpty());
+            }
+        }
+    }
 }

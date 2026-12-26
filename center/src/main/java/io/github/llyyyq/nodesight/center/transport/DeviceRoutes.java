@@ -1,6 +1,7 @@
 package io.github.llyyyq.nodesight.center.transport;
 
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.util.JsonParserDelegate;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -390,6 +391,37 @@ final class DeviceRoutes {
         }
     }
 
+    // 仅这三个直接字段需要精确小数。其余浮点 token 保留非整数类型供结构校验，
+    // 不转换扩展字段的指数；语法、嵌套和重复键仍由原解析器检查。
+    private static JsonNode readFrame(String message) throws IOException {
+        try (var parser = new JsonParserDelegate(JSON.createParser(message)) {
+            @Override
+            public BigDecimal getDecimalValue() throws IOException {
+                return switch (getParsingContext().pathAsPointer().toString()) {
+                    case "/metrics/cpuPercent", "/metrics/networkRxBytesPerSec", "/metrics/networkTxBytesPerSec" ->
+                            decimal(getText());
+                    default -> BigDecimal.ZERO;
+                };
+            }
+        }) {
+            return FRAMES.readTree(parser);
+        }
+    }
+
+    private static BigDecimal decimal(String token) {
+        // 零的指数无需落在 BigDecimal 的 scale 范围内。
+        for (int i = 0; i < token.length(); i++) {
+            char ch = token.charAt(i);
+            if (ch == 'e' || ch == 'E') {
+                break;
+            }
+            if (ch >= '1' && ch <= '9') {
+                return new BigDecimal(token);
+            }
+        }
+        return BigDecimal.ZERO;
+    }
+
     private void message(WsMessageContext ctx) {
         long receivedNanos = System.nanoTime();
         Instant receivedAt = Instant.now();
@@ -398,12 +430,12 @@ final class DeviceRoutes {
             Session session = connection.session;
             JsonNode body;
             try {
-                body = FRAMES.readTree(ctx.message());
+                body = readFrame(ctx.message());
             } catch (NumberFormatException | ArithmeticException invalidExponent) {
                 reject(ctx);
                 return;
             }
-            if (session == null
+            if (session == null || body == null
                     || !session.deviceId().equals(body.path("deviceId").textValue())
                     || !session.sessionId().toString().equals(body.path("sessionId").textValue())) {
                 reject(ctx);
