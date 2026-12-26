@@ -255,6 +255,28 @@ class AgentCliTest implements AgentConsole {
     }
 
     @Test
+    void blankAdapterNamesFailBeforeSelection() {
+        for (String name : List.of("\u00a0", "\u202f", " \u00a0\u3000\u202f ", "a\u202eb", "a\ufffdb")) {
+            fake.candidates = Map.of(name, fake.card);
+            assertEquals(1, bind("--network"));
+            assertEquals(0, prompts);
+            assertNull(code);
+            assertTrue(bodies.isEmpty());
+        }
+    }
+
+    @Test
+    void adapterNameRetainsOriginalSpacing() {
+        String name = " 有线\u00a0网络 2 ";
+        fake.candidates = Map.of(name, fake.card);
+        answers.addAll(List.of("1", "YES"));
+        assertEquals(0, bind("--network"));
+        assertTrue(output.toString().contains(name));
+        assertEquals(1, bodies.size());
+        bodies.remove();
+    }
+
+    @Test
     void afterConsentRecheckNameNotIndex() {
         answers.addAll(List.of("/data area", "1", "YES"));
         onConsent = () -> fake.candidates = Map.of("ahead", new Target("other"), "alpha", fake.card);
@@ -279,6 +301,7 @@ class AgentCliTest implements AgentConsole {
             code = null;
             answers.add("YES");
             assertEquals(1, bind());
+            assertTrue(Files.notExists(Binding.destination(dir)));
             assertEquals(1, bodies.size());
             bodies.remove();
         } finally {
