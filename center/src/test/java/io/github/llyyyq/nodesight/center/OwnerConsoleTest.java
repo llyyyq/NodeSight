@@ -1,5 +1,7 @@
 package io.github.llyyyq.nodesight.center;
 
+import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -19,6 +21,44 @@ import static org.junit.jupiter.api.Assertions.*;
 class OwnerConsoleTest {
     @TempDir
     Path directory;
+
+    @Test
+    void cpuCommandsShowMissingAndValidateHistoryWindow() {
+        try (var registry = open()) {
+            var id = registry.bind(registry.issue("one").code(), "linux", List.of("cpu")).orElseThrow().deviceId();
+            var text = commands(registry, "list\nhistory " + id + "\nhistory " + id + " 1440");
+            assertTrue(text.contains("cpuPercent=- lastMetricAt=- metricStatus=MISSING droppedSamples=0"));
+            assertEquals(2, text.lines().filter(line -> line.equals("samples=0")).count());
+            for (String bad : List.of("0", "-1", "1441", "xxx")) {
+                assertTrue(commands(registry, "history " + id + " " + bad).startsWith("error"));
+            }
+        }
+    }
+
+    @Test
+    void cpuHistoryShowsReceiptSkewMissingAndReconnectGap() throws Exception {
+        try (var registry = open()) {
+            var device = registry.bind(registry.issue("one").code(), "linux", List.of("cpu")).orElseThrow();
+            var id = device.deviceId();
+            var session = registry.connect(id, device.credential(), () -> {}).orElseThrow();
+            registry.heartbeat(session);
+            var now = java.time.Instant.now();
+            registry.metric(session, new CpuSample(id,
+                    session.sessionId().toString(), 1, now.minusSeconds(11), now, 0d, null), System.nanoTime()).get();
+            assertTrue(commands(registry, "list").contains("cpuPercent=0.0"));
+            var next = registry.connect(id, device.credential(), () -> {}).orElseThrow();
+            registry.heartbeat(next);
+            registry.metric(next, new CpuSample(id,
+                    next.sessionId().toString(), 1, now, now, null,
+                    CpuSample.Missing.NO_INTERVAL), System.nanoTime()).get();
+            var lines = commands(registry, "list\nhistory " + id);
+            assertTrue(lines.contains("metricStatus=MISSING"));
+            assertTrue(lines.contains("samples=2"));
+            assertTrue(lines.contains("receivedAt=" + now));
+            assertTrue(lines.contains("skew=true"));
+            assertTrue(lines.contains("missing=NO_INTERVAL skew=false gap=true"));
+        }
+    }
 
     private DeviceRegistry open() {
         return DeviceRegistry.open(directory.resolve("owner.db"));

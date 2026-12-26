@@ -1,5 +1,7 @@
 package io.github.llyyyq.nodesight.center.device;
 
+import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Clock;
@@ -36,6 +38,41 @@ class DeviceRecoveryTest {
             return start.plusNanos(nanos.get());
         }
     };
+
+    private CpuSample point(DeviceSessions.Session s, long seq, Double value) {
+        return new CpuSample(s.deviceId(), s.sessionId().toString(),
+                seq, clock.instant(), clock.instant(), value, value == null
+                ? CpuSample.Missing.NO_INTERVAL : null);
+    }
+
+    @Test
+    void cpuFreshnessUsesReceiptAndNeverRenewsHeartbeat() throws Exception {
+        try (var registry = open()) {
+            var device = bind(registry);
+            var session = connect(registry, device);
+            String id = device.deviceId();
+            assertTrue(registry.heartbeat(session).isPresent());
+            long receipt = nanos.get();
+            var zero = point(session, 2, 0d);
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            assertEquals(DeviceAccess.MetricResult.ACCEPTED, registry.metric(session, zero, receipt).get());
+            nanos.set(receipt + TimeUnit.SECONDS.toNanos(15));
+            assertEquals("FRESH", registry.cpu(id).status());
+            nanos.incrementAndGet();
+            registry.metric(session, point(session, 4, null), nanos.get()).get();
+            registry.metric(session, point(session, 3, 99d), nanos.get()).get();
+            assertEquals("STALE", registry.cpu(id).status());
+            assertEquals(zero.receivedAt(), registry.cpu(id).receivedAt());
+            assertEquals(0d, registry.cpu(id).percent());
+            nanos.set(receipt + TimeUnit.SECONDS.toNanos(30));
+            registry.metric(session, point(session, 5, 42d), nanos.get()).get();
+            assertEquals(REPORT_TIMEOUT, registry.devices().getFirst().heartbeatStatus());
+            assertEquals("STALE", registry.cpu(id).status());
+            connect(registry, device);
+            assertEquals("MISSING", registry.cpu(id).status());
+            assertEquals(4, registry.history(id, 15).size());
+        }
+    }
 
     private Path database() {
         return directory.resolve("devices.db");

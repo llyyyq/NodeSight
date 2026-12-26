@@ -1,6 +1,8 @@
 package io.github.llyyyq.nodesight.center.transport;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.github.llyyyq.nodesight.center.telemetry.CpuHistory;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess.Registration;
 import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
 import io.github.llyyyq.nodesight.center.device.HeartbeatStatus;
@@ -312,6 +314,125 @@ class DeviceAccessIntegrationTest {
             Thread.sleep(5);
         } while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3));
         throw new AssertionError("Did not observe SQLite write: " + method);
+    }
+
+    @Test
+    void cpuContractUsesRealSessionAndCommitsBeforeAck(@TempDir Path dir) throws Exception {
+        var db = dir.resolve("devices.db");
+        try (var registry = DeviceRegistry.open(db); var client = certificate.client(); var server = start(registry)) {
+            var network = new Network(client, server.port());
+            var device = network.bind(registry.issue("cpu").code());
+            var c = network.connect(device);
+            c.heartbeat("ACTIVE");
+            var before = registry.devices().getFirst().lastHeartbeatAt();
+            var point = metric(c);
+            c.peer.send(point.toString());
+            var ack = c.peer.read();
+            assertEquals("metricAck", ack.path("type").asText());
+            assertEquals("ACCEPTED", ack.path("status").asText());
+            assertEquals(c.sessionId.toString(), ack.path("sessionId").asText());
+            assertEquals(point.path("sequence"), ack.path("sequence"));
+            try (var observer = new CpuHistory(
+                    db, java.time.Clock.systemUTC(), p -> false)) {
+                assertEquals(42.5, observer.latest(c.deviceId, c.sessionId.toString()).orElseThrow().cpuPercent());
+            }
+            c.peer.send(point.toString());
+            assertEquals("DUPLICATE", c.peer.read().path("status").asText());
+            point.withObject("/metrics").put("cpuPercent", 0);
+            c.peer.send(point.toString());
+            assertEquals("CONFLICT", c.peer.read().path("status").asText());
+            point.put("sequence", 2);
+            c.peer.send(point.toString());
+            assertEquals("ACCEPTED", c.peer.read().path("status").asText());
+            point.put("sequence", 3);
+            point.withObject("/metrics").remove("cpuPercent");
+            point.putObject("missingReasons").put("cpuPercent", "NO_INTERVAL");
+            c.peer.send(point.toString());
+            assertEquals("ACCEPTED", c.peer.read().path("status").asText());
+            assertEquals(before, registry.devices().getFirst().lastHeartbeatAt());
+            assertTrue(registry.pause(c.deviceId));
+            c.peer.send(point.toString());
+            assertEquals("PAUSED", c.peer.read().path("status").asText());
+            c.heartbeat("PAUSED");
+            assertTrue(registry.resume(c.deviceId));
+            c.heartbeat("ACTIVE");
+            try (var conn = DriverManager.getConnection("jdbc:sqlite:" + db);
+                 var sql = conn.createStatement()) {
+                sql.execute("CREATE TRIGGER fail_point BEFORE INSERT ON cpu_point BEGIN SELECT RAISE(ABORT,'fail'); END");
+                c.peer.send(point.put("sequence", 4).toString());
+                assertEquals("STORAGE_ERROR", c.peer.read().path("status").asText());
+                sql.execute("DROP TRIGGER fail_point");
+            }
+            c.peer.send(point.toString());
+            assertEquals("ACCEPTED", c.peer.read().path("status").asText());
+        }
+    }
+
+    private static ObjectNode metric(Connection c) throws Exception {
+        var path = Path.of("../contracts/examples/metric-v1.json");
+        var point = (ObjectNode) JSON.readTree(Files.readString(path));
+        return point.put("deviceId", c.deviceId).put("sessionId", c.sessionId.toString());
+    }
+
+    @Test
+    void cpuInvalidFramesCloseOnlyTheirOwnConnection(@TempDir Path dir) throws Exception {
+        try (var registry = DeviceRegistry.open(dir.resolve("devices.db")); var client = certificate.client();
+             var server = start(registry)) {
+            var network = new Network(client, server.port());
+            var device = network.bind(registry.issue("cpu").code());
+            for (int i = 0; i < 8; i++) {
+                var c = network.connect(device);
+                c.heartbeat("ACTIVE");
+                var point = metric(c);
+                switch (i) {
+                    case 0 -> point.put("version", 2);
+                    case 1 -> point.withObject("/metrics").putNull("cpuPercent");
+                    case 2 -> point.withObject("/metrics").put("cpuPercent", 101);
+                    case 3 -> point.put("sessionId", "wrong");
+                    case 4 -> point.put("sequence", 1.5);
+                    case 5 -> point.putObject("missingReasons").put("cpuPercent", "NO_INTERVAL");
+                    case 6 -> point.put("sampledAt", "bad");
+                    case 7 -> point.withObject("/metrics").put("cpuPercent", "0");
+                }
+                c.peer.send(point.toString());
+                c.peer.expectClosed();
+            }
+        }
+    }
+
+    @Test
+    void cpuBusyDoesNotBlockHeartbeatOrLeakIntoReplacement(@TempDir Path dir) throws Exception {
+        var db = dir.resolve("devices.db");
+        try (var registry = DeviceRegistry.open(db); var client = certificate.client(); var server = start(registry);
+             var conn = DriverManager.getConnection("jdbc:sqlite:" + db); var sql = conn.createStatement()) {
+            var network = new Network(client, server.port());
+            var device = network.bind(registry.issue("cpu").code());
+            var c = network.connect(device);
+            c.heartbeat("ACTIVE");
+            var point = metric(c);
+            sql.execute("BEGIN IMMEDIATE");
+            try {
+                for (int i = 1; i <= 9; i++) {
+                    c.peer.send(point.put("sequence", i).toString());
+                }
+                var busy = c.peer.read();
+                assertEquals(9, busy.path("sequence").longValue());
+                assertEquals("BUSY", busy.path("status").asText());
+                assertEquals(1, registry.cpu(c.deviceId).dropped());
+                c.heartbeat("ACTIVE");
+                var next = network.connect(device);
+                next.heartbeat("ACTIVE");
+                c.peer.expectClosed();
+                sql.execute("ROLLBACK");
+                next.peer.send(metric(next).toString());
+                assertEquals("ACCEPTED", next.peer.read().path("status").asText());
+                var history = registry.history(next.deviceId, 15);
+                assertEquals(1, history.size());
+                assertEquals(next.sessionId.toString(), history.getFirst().sessionId());
+            } finally {
+                conn.close();
+            }
+        }
     }
 
     private static DeviceServer start(DeviceRegistry registry) {

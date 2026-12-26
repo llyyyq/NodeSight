@@ -17,6 +17,20 @@ class CpuHistoryTest {
     @TempDir Path dir;
     private final Instant now = Instant.parse("2026-12-26T00:00:00.123456789Z");
 
+    @Test
+    void d06PruneOnlyRetiredSessionsWithNoRemainingHistory() throws Exception {
+        try (var h = open(now)) {
+            h.append(sample(4, now, 42));
+            assertEquals(0, h.pruneSessions((device, session) -> false));
+        }
+        try (var h = open(now.plusSeconds(86401))) {
+            assertEquals(1, h.cleanup(1));
+            assertEquals(0, h.pruneSessions((device, session) -> true));
+            assertEquals(REPLAY, h.append(sample(3, now.plusSeconds(86401), 1)));
+            assertEquals(1, h.pruneSessions((device, session) -> false));
+        }
+    }
+
     private Path db() { return dir.resolve("nodesight.db"); }
 
     private CpuHistory open(Instant time) throws SQLException {
