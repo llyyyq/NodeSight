@@ -197,8 +197,13 @@ public final class LinuxDisk implements DiskSampler.Source {
                 throw new DiskSampler.TargetChangedException();
             }
             var value = volume.read();
-            if (mapping != null && !target.equals(resolve(selected, volume, mapping, target))) {
-                throw new DiskSampler.TargetChangedException();
+            if (mapping != null) {
+                // 先保留已观察到的换卷证据，映射查询期间仍可能发生换挂。
+                UUID uuid = checkedUuid(volume, target);
+                verify(selected, volume.fd());
+                if (!mapping.matches(selected.mount(), uuid)) {
+                    throw new IOException();
+                }
             }
             verify(selected, volume.fd());
             return new Snapshot(target, value);
@@ -208,15 +213,20 @@ public final class LinuxDisk implements DiskSampler.Source {
     private Target resolve(Identity identity, LinuxVolume volume, Mapping mapping, Target expected)
             throws IOException {
         Mount mount = identity.mount();
+        UUID uuid = checkedUuid(volume, expected);
+        if (!"ext4".equals(mount.type()) || !mapping.matches(mount, uuid)) {
+            throw new IOException();
+        }
+        return new Target(path, mount.decodedRoot(), mount.type(), identity.inode(), uuid);
+    }
+
+    private static UUID checkedUuid(LinuxVolume volume, Target expected) throws IOException {
         UUID uuid = volume.fileSystemUuid();
         // 短 fd 已给出有效身份，不能让后续映射暂失掩盖换卷证据。
         if (expected != null && !expected.fileSystemUuid().equals(uuid)) {
             throw new DiskSampler.TargetChangedException();
         }
-        if (!"ext4".equals(mount.type()) || !mapping.matches(mount, uuid)) {
-            throw new IOException();
-        }
-        return new Target(path, mount.decodedRoot(), mount.type(), identity.inode(), uuid);
+        return uuid;
     }
 
     private static boolean mapped(Mount mount, UUID uuid) throws IOException {

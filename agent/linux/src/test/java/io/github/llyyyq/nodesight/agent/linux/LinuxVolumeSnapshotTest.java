@@ -30,7 +30,7 @@ class LinuxVolumeSnapshotTest {
         var sampler = disk.openTarget(saved, store);
         var valid = new DiskSampler.Value(100, 80);
         assertEquals(valid, sampler.sample());
-        for (int check = 1; check <= 5; check++) {
+        for (int check = 1; check <= 6; check++) {
             for (IOException fault : new IOException[]{null, new AccessDeniedException("private"), new IOException()}) {
                 store.untilFault = check;
                 store.fault = fault;
@@ -463,6 +463,132 @@ class LinuxVolumeSnapshotTest {
         table.store.check(1, 1, 1);
     }
 
+    @Test
+    void postReadMountConflictPrecedesFailedMappingAndClose() throws IOException {
+        for (boolean closeError : List.of(false, true)) {
+            var table = new Table();
+            var store = table.store;
+            var disk = table.disk();
+            var saved = disk.bindTarget(store);
+            var running = disk.openTarget(saved, store);
+            assertEquals(COMPLETE_A, running.sample());
+            store.afterRead = () -> {
+                table.rows = OTHER;
+                store.claims = List.of();
+                store.closeError = closeError;
+            };
+            assertInstanceOf(DiskSampler.Missing.class, running.sample());
+            store.check(3, 3, 3);
+            store.afterRead = null;
+            store.claims = null;
+            store.closeError = false;
+            table.rows = ROW;
+            assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+            store.check(3, 3, 3);
+            assertEquals(COMPLETE_A, disk.openTarget(saved, store).sample());
+            store.check(4, 4, 4);
+        }
+    }
+
+    @Test
+    void descriptorConflictBeforePostReadMappingIsPermanent() throws IOException {
+        var store = new PathStore(Change.NONE);
+        var disk = store.disk();
+        var running = disk.openTarget(disk.bindTarget(store), store);
+        assertEquals(COMPLETE_A, running.sample());
+        store.afterRead = () -> {
+            store.wrong = new Node(37, 2049, 2, true);
+            store.claims = List.of();
+        };
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        store.afterRead = null;
+        store.wrong = null;
+        store.claims = null;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        store.check(3, 3, 3);
+    }
+
+    @Test
+    void validDifferentUuidPrecedesUnavailableDescriptorAndClose() throws IOException {
+        var store = new PathStore(Change.NONE);
+        var disk = store.disk();
+        var running = disk.openTarget(disk.bindTarget(store), store);
+        assertEquals(COMPLETE_A, running.sample());
+        store.afterRead = () -> {
+            store.uuid = new UUID(2, 3);
+            store.hideDescriptor = true;
+            store.closeError = true;
+        };
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        store.afterRead = null;
+        store.uuid = FS;
+        store.hideDescriptor = false;
+        store.closeError = false;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        store.check(3, 3, 3);
+    }
+
+    @Test
+    void finalCheckStillRejectsReplacementDuringMapping() throws IOException {
+        var table = new Table();
+        var store = table.store;
+        var disk = table.disk();
+        Mapping swap = (mount, uuid) -> {
+            if (store.stats > 0) {
+                table.rows = OTHER;
+            }
+            return store.matches(mount, uuid);
+        };
+        assertThrows(IOException.class, () -> disk.bindTarget(swap));
+        store.check(1, 1, 1);
+        table.rows = ROW;
+        var saved = disk.bindTarget(store);
+        var running = disk.openTarget(saved, (mount, uuid) -> {
+            if (store.stats == 4) {
+                table.rows = OTHER;
+            }
+            return store.matches(mount, uuid);
+        });
+        assertEquals(COMPLETE_A, running.sample());
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        table.rows = ROW;
+        assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
+        store.check(4, 4, 4);
+    }
+
+    @Test
+    void unobservedTransientOverlayDoesNotInvalidatePinnedDescriptor() throws IOException {
+        var store = new PathStore(Change.NONE);
+        var disk = store.disk();
+        var running = disk.openTarget(disk.bindTarget(store), store);
+        assertEquals(COMPLETE_A, running.sample());
+        // 只在 fstatvfs 桩内部切换再恢复，所有身份检查均读到 A。
+        store.change = Change.TEMPORARY;
+        assertEquals(COMPLETE_A, running.sample());
+        assertEquals(20, store.visibleAvailable);
+        store.change = Change.NONE;
+        assertEquals(COMPLETE_A, running.sample());
+        store.check(4, 4, 4);
+    }
+
+    @Test
+    void postReadMappingOrCloseFailureAloneAllowsRecovery() throws IOException {
+        var store = new PathStore(Change.NONE);
+        var disk = store.disk();
+        var running = disk.openTarget(disk.bindTarget(store), store);
+        assertEquals(COMPLETE_A, running.sample());
+        store.afterRead = () -> store.claims = List.of();
+        assertEquals(DiskSampler.Missing.READ_FAILED, running.sample());
+        store.afterRead = null;
+        store.claims = null;
+        assertEquals(COMPLETE_A, running.sample());
+        store.closeError = true;
+        assertEquals(DiskSampler.Missing.READ_FAILED, running.sample());
+        store.closeError = false;
+        assertEquals(COMPLETE_A, running.sample());
+        store.check(6, 6, 6);
+    }
+
     private enum Fault { DENIED, IO, DEVICE, FD }
 
     private static final class Table extends Proc {
@@ -536,7 +662,7 @@ class LinuxVolumeSnapshotTest {
     @Test
     void mountRecordPrecedesPathFailures() throws IOException {
         for (var fault : List.of(Fault.DENIED, Fault.IO, Fault.DEVICE)) {
-            for (int step = 1; step <= 5; step++) {
+            for (int step = 1; step <= 6; step++) {
                 checkObservation(fault, step);
             }
         }
@@ -546,6 +672,7 @@ class LinuxVolumeSnapshotTest {
     void descriptorMountIdPrecedesAttributeFailure() throws IOException {
         checkObservation(Fault.FD, 1);
         checkObservation(Fault.FD, 2);
+        checkObservation(Fault.FD, 3);
     }
 
     private void checkObservation(Fault fault, int step) throws IOException {
@@ -561,7 +688,7 @@ class LinuxVolumeSnapshotTest {
         assertEquals(DiskSampler.Missing.TARGET_CHANGED, running.sample());
         assertEquals(0, table.failedLookups);
         int opens = 2 + (fault == Fault.FD || step >= 3 ? 1 : 0);
-        int stats = 2 + ((fault == Fault.FD ? step == 2 : step >= 4) ? 1 : 0);
+        int stats = 2 + ((fault == Fault.FD ? step >= 2 : step >= 4) ? 1 : 0);
         table.store.check(opens, stats, opens);
         assertEquals(COMPLETE_A, disk.openTarget(saved, table.store).sample());
         table.store.check(opens + 1, stats + 1, opens + 1);
@@ -574,7 +701,7 @@ class LinuxVolumeSnapshotTest {
             var disk = table.disk();
             var saved = disk.bindTarget(table.store);
             var running = disk.openTarget(saved, table.store);
-            table.inject(fault, fault == Fault.FD ? 2 : 5, false);
+            table.inject(fault, fault == Fault.FD ? 3 : 6, false);
             assertInstanceOf(DiskSampler.Missing.class, running.sample());
             table.id = 73;
             table.inject(null, 0, false);
@@ -611,6 +738,7 @@ class LinuxVolumeSnapshotTest {
 
         private UUID uuid = FS;
         private UUID uuidAfterRead;
+        private Runnable afterRead;
         private List<String> claims;
 
         LinuxDisk disk() {
@@ -723,6 +851,9 @@ class LinuxVolumeSnapshotTest {
             data.setLong(32, opened != B ? 80 : 20);
             if (change == Change.TEMPORARY) {
                 path = A;
+            }
+            if (afterRead != null) {
+                afterRead.run();
             }
             return 0;
         }
