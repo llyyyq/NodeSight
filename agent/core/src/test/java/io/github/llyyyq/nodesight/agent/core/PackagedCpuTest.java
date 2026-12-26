@@ -448,6 +448,7 @@ class PackagedCpuTest {
             boolean alive = true;
             boolean forced;
             boolean timeout;
+            int exitCode;
 
             public java.io.OutputStream getOutputStream() { return input; }
             public java.io.InputStream getInputStream() { throw new UnsupportedOperationException(); }
@@ -457,7 +458,7 @@ class PackagedCpuTest {
                 if (alive) {
                     throw new IllegalThreadStateException();
                 }
-                return 0;
+                return exitCode;
             }
             public void destroy() { forced = true; }
             public boolean waitFor(long limit, TimeUnit unit) {
@@ -466,6 +467,35 @@ class PackagedCpuTest {
                 return !alive;
             }
         }
+
+        var crashed = new Probe();
+        crashed.alive = false;
+        crashed.exitCode = 7;
+        assertThrows(AssertionError.class, () -> new Center(crashed).quit());
+
+        var automatic = new Center(crashed);
+        assertThrows(AssertionError.class, automatic::close);
+        automatic.close();
+        crashed.exitCode = 0;
+        assertThrows(AssertionError.class, () -> new Center(crashed).quit());
+        assertEquals(0, crashed.input.size());
+
+        var failed = new Probe();
+        failed.exitCode = 7;
+        var abnormal = new Center(failed);
+        assertThrows(AssertionError.class, abnormal::close);
+        abnormal.close();
+        assertEquals("quit\n", failed.input.toString(StandardCharsets.UTF_8));
+        assertFalse(failed.forced);
+
+        var explicit = new Probe();
+        var stopped = new Center(explicit);
+        stopped.quit();
+        stopped.close();
+        stopped.close();
+        assertThrows(AssertionError.class, stopped::quit);
+        assertEquals("quit\n", explicit.input.toString(StandardCharsets.UTF_8));
+        assertFalse(explicit.forced);
 
         var normal = new Probe();
         var center = new Center(normal);
@@ -490,6 +520,7 @@ class PackagedCpuTest {
 
     private final class Center implements AutoCloseable {
         private final Process process;
+        private boolean reaped;
         private final LinkedBlockingQueue<String> output = new LinkedBlockingQueue<>(256);
 
         Center(Process process) {
@@ -550,27 +581,32 @@ class PackagedCpuTest {
 
         void quit() throws IOException, InterruptedException {
             if (!process.isAlive()) {
-                return;
+                reaped = true;
+                fail("Center exited before quit, exit code " + process.exitValue());
             }
             try {
                 var writer = process.outputWriter(StandardCharsets.UTF_8);
                 writer.write("quit\n");
                 writer.flush();
                 assertTrue(process.waitFor(10, TimeUnit.SECONDS), "Center quit timed out");
-                assertEquals(0, process.exitValue());
             } catch (IOException | InterruptedException | RuntimeException | AssertionError failure) {
                 try {
                     stop(process);
+                    reaped = true;
                 } catch (InterruptedException | RuntimeException | AssertionError cleanup) {
                     failure.addSuppressed(cleanup);
                 }
                 throw failure;
             }
+            reaped = true;
+            assertEquals(0, process.exitValue());
         }
 
         @Override
         public void close() throws IOException, InterruptedException {
-            quit();
+            if (!reaped) {
+                quit();
+            }
         }
     }
 }
