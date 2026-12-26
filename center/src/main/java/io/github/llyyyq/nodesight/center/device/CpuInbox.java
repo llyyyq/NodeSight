@@ -6,6 +6,7 @@ import io.github.llyyyq.nodesight.center.device.DeviceAccess.State;
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
 import io.github.llyyyq.nodesight.center.telemetry.MetricStore;
 import io.github.llyyyq.nodesight.center.telemetry.Memory;
+import io.github.llyyyq.nodesight.center.telemetry.HostMetrics;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 
 import java.sql.SQLException;
@@ -27,8 +28,20 @@ final class CpuInbox implements AutoCloseable {
 
     private record Reading(CpuSample point, long nanos) {}
 
-    private record Live(Reading latest, Reading cpu, Reading memory) {
-        static final Live EMPTY = new Live(null, null, null);
+    private record HostReadings(Reading disk, Reading rx, Reading tx, Reading tcp) {
+        HostReadings advance(Reading reading) {
+            var host = reading.point().host();
+            var net = host.network();
+            return new HostReadings(
+                    host.disk() != null && host.disk().totalBytes() != null ? reading : disk,
+                    net != null && net.rx().bytesPerSec() != null ? reading : rx,
+                    net != null && net.tx().bytesPerSec() != null ? reading : tx,
+                    host.tcp() != null && host.tcp().established() != null ? reading : tcp);
+        }
+    }
+
+    private record Live(Reading latest, Reading cpu, Reading memory, HostReadings host) {
+        static final Live EMPTY = new Live(null, null, null, new HostReadings(null, null, null, null));
     }
 
     private static final class Lane {
@@ -45,7 +58,7 @@ final class CpuInbox implements AutoCloseable {
             if (before.latest() == null || point.sequence() > before.latest().point().sequence()) {
                 var reading = new Reading(point, job.nanos());
                 live = new Live(reading, point.cpuPercent() == null ? before.cpu() : reading,
-                        point.memory().availableBytes() == null ? before.memory() : reading);
+                        point.memory().availableBytes() == null ? before.memory() : reading, before.host().advance(reading));
             }
         }
     }
@@ -267,10 +280,21 @@ final class CpuInbox implements AutoCloseable {
         var memory = retained(live.memory(), cutoff);
         var latest = retained(live.latest(), cutoff);
         long now = nanoTime.getAsLong();
+        var host = live.host();
+        var view = new DeviceRegistry.HostView(latest == null ? HostMetrics.NONE : latest.point().host(),
+                freshness(retained(host.disk(), cutoff), permit, online, now),
+                freshness(retained(host.rx(), cutoff), permit, online, now),
+                freshness(retained(host.tx(), cutoff), permit, online, now),
+                freshness(retained(host.tcp(), cutoff), permit, online, now));
         return new DeviceRegistry.CpuView(cpu == null ? null : cpu.point().cpuPercent(),
                 cpu == null ? null : cpu.point().receivedAt(), status(cpu, permit, online, now), dropped,
                 latest == null ? Memory.NONE : latest.point().memory(),
-                memory == null ? null : memory.point().receivedAt(), status(memory, permit, online, now));
+                memory == null ? null : memory.point().receivedAt(), status(memory, permit, online, now), view);
+    }
+
+    private static DeviceRegistry.Freshness freshness(Reading valid, Permit permit, boolean online, long now) {
+        return new DeviceRegistry.Freshness(valid == null ? null : valid.point().receivedAt(),
+                status(valid, permit, online, now));
     }
 
     private static Reading retained(Reading reading, java.time.Instant cutoff) {

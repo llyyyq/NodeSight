@@ -2,6 +2,7 @@ package io.github.llyyyq.nodesight.center;
 
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 import io.github.llyyyq.nodesight.center.telemetry.Memory;
+import io.github.llyyyq.nodesight.center.telemetry.HostMetrics;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -40,20 +41,39 @@ class OwnerConsoleTest {
     void cpuHistoryShowsShortPauseAsGapAfterRestart() throws Exception {
         String id;
         try (var registry = open()) {
-            var device = registry.bind(registry.issue("one").code(), "linux", List.of("cpu", "memory")).orElseThrow();
+            var device = registry.bind(registry.issue("one").code(), "linux",
+                    List.of("cpu", "memory", "disk", "network", "tcp")).orElseThrow();
             id = device.deviceId();
             var session = registry.connect(id, device.credential(), () -> {}).orElseThrow();
             registry.heartbeat(session);
-            var now = java.time.Instant.now();
+            var now = java.time.Instant.now().minusSeconds(30);
+            var zero = new HostMetrics.Rate(0d, null);
+            var host = new HostMetrics(new HostMetrics.Disk(1L, 0L, null), new HostMetrics.Network(zero, zero),
+                    new HostMetrics.Tcp(0L, null));
             registry.metric(session, new CpuSample(id, session.sessionId().toString(), 1,
-                    now, now.minusSeconds(1), 0d, null, 1, new Memory(8L, 0L, null)), System.nanoTime()).get();
+                    now, now.minusSeconds(1), 0d, null, 1, new Memory(8L, 0L, null), host), System.nanoTime()).get();
             assertTrue(registry.pause(id));
             assertTrue(registry.resume(id));
             registry.metric(session, new CpuSample(id, session.sessionId().toString(), 2,
-                    now, now, 20d, null, 3, new Memory(8L, 8L, null)), System.nanoTime()).get();
+                    now, now, 20d, null, 3, new Memory(8L, 8L, null), host), System.nanoTime()).get();
+            registry.metric(session, new CpuSample(id, session.sessionId().toString(), 3,
+                    now, now.plusSeconds(10), 20d, null, 3, Memory.NONE, host), System.nanoTime()).get();
+            registry.metric(session, new CpuSample(id, session.sessionId().toString(), 4,
+                    now, now.plusSeconds(20).plusNanos(1), 20d, null, 3, Memory.NONE, host), System.nanoTime()).get();
+            var next = registry.connect(id, device.credential(), () -> {}).orElseThrow();
+            registry.heartbeat(next);
+            registry.metric(next, new CpuSample(id, next.sessionId().toString(), 1,
+                    now, now.plusSeconds(21), 20d, null, 1, Memory.NONE, host), System.nanoTime()).get();
         }
         try (var registry = open()) {
             var lines = commands(registry, "history " + id);
+            var rows = lines.lines().filter(line -> line.startsWith("sessionId=")).toList();
+            assertEquals(5, rows.size());
+            for (String key : List.of("diskGap", "networkRxGap", "networkTxGap", "tcpGap")) {
+                for (int i = 0; i < rows.size(); i++) {
+                    assertTrue(rows.get(i).contains(key + "=" + (i != 0 && i != 2)));
+                }
+            }
             assertTrue(lines.contains("memoryUsedPercent=0.0 memoryMissing=- memoryGap=true"));
             assertTrue(lines.contains("memoryUsedPercent=100.0 memoryMissing=- memoryGap=false"));
             assertTrue(lines.contains("cpuPercent=0.0 missing=- skew=false gap=false"));

@@ -2,6 +2,7 @@ package io.github.llyyyq.nodesight.center;
 
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 import io.github.llyyyq.nodesight.center.telemetry.Memory;
+import io.github.llyyyq.nodesight.center.telemetry.HostMetrics;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -81,14 +82,15 @@ final class OwnerConsole {
                 var cpu = registry.cpu(device.deviceId());
                 out.printf("deviceId=%s state=%s platform=%s capabilities=%s firstSeenAt=%s"
                                 + " lastHeartbeatAt=%s heartbeatStatus=%s cpuPercent=%s lastMetricAt=%s metricStatus=%s droppedSamples=%d"
-                                + " %s memoryStatus=%s lastMemoryAt=%s alias=%s%n",
+                                + " %s memoryStatus=%s lastMemoryAt=%s %s alias=%s%n",
                         device.deviceId(), device.state(), device.platform(), String.join(",", device.capabilities()),
                         device.firstSeenAt(), device.lastHeartbeatAt() == null ? "-" : device.lastHeartbeatAt(),
                         device.state() == DeviceAccess.State.ACTIVE ? device.heartbeatStatus() : "-",
                         cpu.percent() == null ? "-" : cpu.percent(), cpu.receivedAt() == null ? "-" : cpu.receivedAt(),
                         cpu.status(), cpu.dropped(), memoryFields(cpu.memory()),
                         device.capabilities().contains("memory") ? cpu.memoryStatus() : "NOT_ENABLED",
-                        field(cpu.lastMemoryAt()), validAlias(device.alias()) ? device.alias() : "<hidden>");
+                        field(cpu.lastMemoryAt()), hostList(cpu.host(), device.capabilities()),
+                        validAlias(device.alias()) ? device.alias() : "<hidden>");
             }
             return;
         }
@@ -140,13 +142,64 @@ final class OwnerConsole {
             boolean gap = boundary || point.missing() != null || prior != null && prior.missing() != null;
             boolean memoryGap = boundary || point.memory().availableBytes() == null
                     || prior != null && prior.memory().availableBytes() == null;
-            out.printf("sessionId=%s sequence=%d sampledAt=%s receivedAt=%s cpuPercent=%s missing=%s skew=%s gap=%s"
+            out.printf("sessionId=%s sequence=%d sampledAt=%s receivedAt=%s %s cpuPercent=%s missing=%s skew=%s gap=%s"
                             + " %s memoryGap=%s%n",
                     ID.matcher(point.sessionId()).matches() ? point.sessionId() : "-", point.sequence(), point.sampledAt(), point.receivedAt(),
+                    hostHistory(point.host(), prior == null ? null : prior.host(), boundary),
                     point.cpuPercent() == null ? "-" : point.cpuPercent(),
                     point.missing() == null ? "-" : point.missing(), skew, gap, memoryFields(point.memory()), memoryGap);
             prior = point;
         }
+    }
+
+    private static String hostFields(HostMetrics host) {
+        var disk = host.disk();
+        var net = host.network();
+        var tcp = host.tcp();
+        return "diskTotalBytes=" + field(disk == null ? null : disk.totalBytes())
+                + " diskAvailableBytes=" + field(disk == null ? null : disk.availableBytes())
+                + " diskMissing=" + field(disk == null ? null : disk.missing())
+                + " networkRxBytesPerSec=" + field(net == null ? null : net.rx().bytesPerSec())
+                + " networkRxMissing=" + field(net == null ? null : net.rx().missing())
+                + " networkTxBytesPerSec=" + field(net == null ? null : net.tx().bytesPerSec())
+                + " networkTxMissing=" + field(net == null ? null : net.tx().missing())
+                + " tcpEstablished=" + field(tcp == null ? null : tcp.established())
+                + " tcpMissing=" + field(tcp == null ? null : tcp.missing());
+    }
+
+    private static String hostList(DeviceRegistry.HostView view, java.util.List<String> caps) {
+        return hostFields(view.latest())
+                + freshness("disk", view.disk(), caps.contains("disk"))
+                + freshness("networkRx", view.rx(), caps.contains("network"))
+                + freshness("networkTx", view.tx(), caps.contains("network"))
+                + freshness("tcp", view.tcp(), caps.contains("tcp"));
+    }
+
+    private static String freshness(String key, DeviceRegistry.Freshness value, boolean enabled) {
+        String suffix = Character.toUpperCase(key.charAt(0)) + key.substring(1);
+        return " " + key + "Status=" + (enabled ? value.status() : "NOT_ENABLED")
+                + " last" + suffix + "At=" + (enabled ? field(value.at()) : "-");
+    }
+
+    private static String hostHistory(HostMetrics host, HostMetrics prior, boolean boundary) {
+        return hostFields(host)
+                + " diskGap=" + (boundary || noDisk(host) || prior != null && noDisk(prior))
+                + " networkRxGap=" + (boundary || noRate(host, true) || prior != null && noRate(prior, true))
+                + " networkTxGap=" + (boundary || noRate(host, false) || prior != null && noRate(prior, false))
+                + " tcpGap=" + (boundary || noTcp(host) || prior != null && noTcp(prior));
+    }
+
+    private static boolean noDisk(HostMetrics host) {
+        return host.disk() == null || host.disk().totalBytes() == null;
+    }
+
+    private static boolean noRate(HostMetrics host, boolean rx) {
+        var net = host.network();
+        return net == null || (rx ? net.rx() : net.tx()).bytesPerSec() == null;
+    }
+
+    private static boolean noTcp(HostMetrics host) {
+        return host.tcp() == null || host.tcp().established() == null;
     }
 
     private static String memoryFields(Memory memory) {

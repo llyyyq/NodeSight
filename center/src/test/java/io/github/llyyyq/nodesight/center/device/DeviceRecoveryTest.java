@@ -2,6 +2,7 @@ package io.github.llyyyq.nodesight.center.device;
 
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 import io.github.llyyyq.nodesight.center.telemetry.Memory;
+import io.github.llyyyq.nodesight.center.telemetry.HostMetrics;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -482,5 +483,66 @@ class DeviceRecoveryTest {
             nanos.addAndGet(TimeUnit.SECONDS.toNanos(30));
             assertEquals(REPORT_TIMEOUT, registry.devices().getFirst().heartbeatStatus());
         }
+    }
+
+    @Test
+    void d02HostTimesFollowOnlyNewerValidReadingsInCurrentSession() throws Exception {
+        try (var registry = open()) {
+            var device = registry.bind(registry.issue("host").code(), "linux",
+                    List.of("cpu", "disk", "network", "tcp")).orElseThrow();
+            var id = device.deviceId();
+            var session = connect(registry, device);
+            registry.heartbeat(session);
+            var zero = new HostMetrics.Rate(0d, null);
+            var disk = new HostMetrics.Disk(1L, 0L, null);
+            var full = new HostMetrics(disk, new HostMetrics.Network(zero, zero), new HostMetrics.Tcp(0L, null));
+            var first = clock.instant();
+            hostPoint(registry, session, 1, 1, full);
+            nanos.addAndGet(SECONDS.toNanos(10));
+            var second = clock.instant();
+            var partial = new HostMetrics(null,
+                    new HostMetrics.Network(new HostMetrics.Rate(null, CpuSample.Missing.NO_INTERVAL), zero),
+                    new HostMetrics.Tcp(null, HostMetrics.Missing.UNAVAILABLE));
+            hostPoint(registry, session, 3, 1, partial);
+            nanos.addAndGet(SECONDS.toNanos(5));
+            hostPoint(registry, session, 2, 1, full);
+            assertEquals(3, registry.history(id, 15).size());
+            var view = registry.cpu(id).host();
+            assertEquals(partial, view.latest());
+            assertEquals(new DeviceRegistry.Freshness(first, "FRESH"), view.disk());
+            assertEquals(view.disk(), view.rx());
+            assertEquals(view.disk(), view.tcp());
+            assertEquals(new DeviceRegistry.Freshness(second, "FRESH"), view.tx());
+            nanos.incrementAndGet();
+            var expired = registry.cpu(id).host();
+            assertEquals("STALE", expired.rx().status());
+            assertEquals("STALE", expired.disk().status());
+            assertEquals("STALE", expired.tcp().status());
+            assertEquals("FRESH", expired.tx().status());
+            assertTrue(registry.pause(id));
+            assertEquals("STALE", registry.cpu(id).host().tx().status());
+            assertTrue(registry.resume(id));
+            hostPoint(registry, session, 4, 3, HostMetrics.NONE);
+            assertEquals("STALE", registry.cpu(id).host().tx().status());
+            hostPoint(registry, session, 5, 3, full);
+            assertEquals("FRESH", registry.cpu(id).host().tx().status());
+            nanos.addAndGet(SECONDS.toNanos(15));
+            assertEquals("STALE", registry.cpu(id).host().tx().status());
+            nanos.addAndGet(SECONDS.toNanos(86400 - 15));
+            assertEquals(full, registry.cpu(id).host().latest());
+            nanos.incrementAndGet();
+            assertEquals(HostMetrics.NONE, registry.cpu(id).host().latest());
+            hostPoint(registry, session, 6, 3, full);
+            connect(registry, device);
+            assertEquals("MISSING", registry.cpu(id).host().disk().status());
+            assertNull(registry.cpu(id).host().tcp().at());
+        }
+    }
+
+    private void hostPoint(DeviceRegistry registry, DeviceSessions.Session session, long seq,
+                           long epoch, HostMetrics host) throws Exception {
+        var frame = new CpuSample(session.deviceId(), session.sessionId().toString(), seq, clock.instant(),
+                clock.instant(), 0d, null, epoch, Memory.NONE, host);
+        assertEquals(DeviceAccess.MetricResult.ACCEPTED, registry.metric(session, frame, nanos.get()).get().status());
     }
 }

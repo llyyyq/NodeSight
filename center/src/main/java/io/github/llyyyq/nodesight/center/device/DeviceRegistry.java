@@ -3,6 +3,7 @@ package io.github.llyyyq.nodesight.center.device;
 import io.github.llyyyq.nodesight.center.telemetry.CpuHistory;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
 import io.github.llyyyq.nodesight.center.telemetry.Memory;
+import io.github.llyyyq.nodesight.center.telemetry.HostMetrics;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -156,8 +157,12 @@ public final class DeviceRegistry implements DeviceAccess, AutoCloseable {
         return changeState(deviceId, State.ACTIVE);
     }
 
+    public record Freshness(Instant at, String status) {}
+
+    public record HostView(HostMetrics latest, Freshness disk, Freshness rx, Freshness tx, Freshness tcp) {}
+
     public record CpuView(Double percent, Instant receivedAt, String status, long dropped,
-                          Memory memory, Instant lastMemoryAt, String memoryStatus) {}
+                          Memory memory, Instant lastMemoryAt, String memoryStatus, HostView host) {}
 
     public synchronized CpuView cpu(String id) {
         return cpu.view(id, sessions.snapshot(id).status() == HeartbeatStatus.ONLINE);

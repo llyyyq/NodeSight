@@ -361,4 +361,57 @@ class MemoryIntegrationTest {
             }
         }
     }
+
+    @Test
+    void d02HostConsoleSeparatesDirectionsAndGaps() throws Exception {
+        try (var c = open("cpu", "memory", "network", "disk", "tcp")) {
+            var full = metric(c, "metric-v2-full.json");
+            submit(c, full, "ACCEPTED");
+            var text = ConsoleProbe.query(registry, c.deviceId());
+            assertTrue(text.contains("diskTotalBytes=53687091200 diskAvailableBytes=0"));
+            assertTrue(text.contains("tcpEstablished=0"));
+            assertFalse(text.contains("diskUsedPercent"));
+            for (int seq : List.of(2, 4)) {
+                String missing = seq == 2 ? RX : TX;
+                String other = seq == 2 ? TX : RX;
+                var point = full.deepCopy().put("sequence", seq);
+                point.withObject("/metrics").put(other, 0).remove(missing);
+                point.putObject("missingReasons").put(missing, "NO_INTERVAL");
+                submit(c, point, "ACCEPTED");
+                var live = ConsoleProbe.query(registry, c.deviceId()).lines().skip(1).findFirst().orElseThrow();
+                assertTrue(live.contains(missing + "=- " + missing.replace("BytesPerSec", "Missing") + "=NO_INTERVAL"));
+                assertTrue(live.contains(other + "=0.0 "));
+                submit(c, full.put("sequence", seq + 1), "ACCEPTED");
+            }
+            submit(c, metric(c).put("sequence", 6), "ACCEPTED");
+            var output = ConsoleProbe.query(registry, c.deviceId());
+            var live = output.lines().skip(1).findFirst().orElseThrow();
+            assertTrue(live.contains("diskTotalBytes=- diskAvailableBytes=- diskMissing=-"));
+            assertTrue(live.contains("tcpEstablished=- tcpMissing=-"));
+            assertTrue(live.contains("networkRxStatus=FRESH"));
+            var rows = output.lines().filter(l -> l.startsWith("sessionId=")).toList();
+            assertEquals(6, rows.size());
+            for (int i = 0; i < 6; i++) {
+                var row = rows.get(i);
+                assertTrue(row.contains("networkRxGap=" + (i == 1 || i == 2 || i == 5)));
+                assertTrue(row.contains("networkTxGap=" + (i >= 3)));
+                assertTrue(row.contains("diskGap=" + (i == 5)));
+                assertTrue(row.contains("tcpGap=" + (i == 5)));
+            }
+        }
+    }
+
+    @Test
+    void d01OnlyBoundHostMetricsCanBeMissing() throws Exception {
+        try (var c = open("cpu", "tcp")) {
+            var point = metric(c);
+            point.putObject("missingReasons").put("tcpEstablished", "UNAVAILABLE");
+            submit(c, point, "ACCEPTED");
+            var text = ConsoleProbe.query(registry, c.deviceId());
+            assertTrue(text.contains("tcpEstablished=- tcpMissing=UNAVAILABLE"));
+            assertTrue(text.contains("tcpStatus=MISSING lastTcpAt=-"));
+            assertTrue(text.contains("diskStatus=NOT_ENABLED lastDiskAt=-"));
+            assertTrue(text.contains("networkTxStatus=NOT_ENABLED lastNetworkTxAt=-"));
+        }
+    }
 }
