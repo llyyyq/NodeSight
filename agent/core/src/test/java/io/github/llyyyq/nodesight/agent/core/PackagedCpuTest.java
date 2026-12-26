@@ -129,6 +129,7 @@ class PackagedCpuTest {
                 Thread.sleep(1000);
                 Instant resume = Instant.now();
                 center.change("resume", id);
+                assertEquals("STALE", field(center.command("list"), "metricStatus"));
                 center.await(query, rows -> {
                     var keys = history(rows).keySet();
                     assertTrue(keys.contains(prior));
@@ -137,6 +138,7 @@ class PackagedCpuTest {
                         assertTrue(prior.session().equals(field(row, "sessionId")), "Unexpected takeover");
                         if (!seq.equals(prior.sequence())) {
                             assertTrue(Long.parseLong(seq) > Long.parseLong(prior.sequence()));
+                            assertEquals("true", field(row, "gap"), "Missing permission boundary");
                             var elapsed = Duration.between(resume, Instant.parse(field(row, "sampledAt")));
                             assertTrue(elapsed.compareTo(Duration.ofSeconds(5)) >= 0,
                                     () -> "Sample too early after resume (ms): " + elapsed.toMillis());

@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "type": "metric.sample",
+  "deviceId": "demo-device-01",
+  "sessionId": "demo-session-01",
+  "epoch": 1,
+  "sequence": 1,
+  "sampledAt": "2026-12-23T02:24:05Z",
+  "metrics": {
+    "cpuPercent": 42.5
+  }
+}

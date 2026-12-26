@@ -20,11 +20,30 @@ final class Protocol {
         }
     }
 
+    static final class Incompatible extends IOException {}
+
+    static long epoch(JsonNode node) throws IOException {
+        var value = node.path("epoch");
+        if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() <= 0) {
+            throw new Incompatible();
+        }
+        return value.longValue();
+    }
+
     static JsonNode parse(String text) throws IOException {
         require(text.getBytes(StandardCharsets.UTF_8).length <= 4096);
         var node = JSON.readTree(text);
         var version = node.get("version");
-        require(node.isObject() && (version == null || version.isInt() && version.intValue() == 1));
+        require(node.isObject());
+        boolean metric = "metric.sample".equals(node.path("type").textValue());
+        if (metric || version != null) {
+            if (version == null || !version.isInt() || version.intValue() != (metric ? 2 : 1)) {
+                throw new Incompatible();
+            }
+            if (metric) {
+                epoch(node);
+            }
+        }
         return node;
     }
 
@@ -34,9 +53,13 @@ final class Protocol {
         return value;
     }
 
-    static JsonNode metric(String id, String session, long sequence, Instant time, CpuSampler.Sample sample) {
-        var node = JSON.createObjectNode().put("version", 1).put("type", "metric.sample")
-                .put("deviceId", id).put("sessionId", session).put("sequence", sequence)
+    static JsonNode metric(String id, String session, long epoch, long sequence, Instant time,
+                           CpuSampler.Sample sample) {
+        if (epoch <= 0 || sequence <= 0) {
+            throw new IllegalArgumentException();
+        }
+        var node = JSON.createObjectNode().put("version", 2).put("type", "metric.sample")
+                .put("deviceId", id).put("sessionId", session).put("epoch", epoch).put("sequence", sequence)
                 .put("sampledAt", time.toString());
         var metrics = node.putObject("metrics");
         switch (sample) {
