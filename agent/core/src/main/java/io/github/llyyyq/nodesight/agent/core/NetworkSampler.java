@@ -10,7 +10,20 @@ public final class NetworkSampler {
     }
 
     /** 仅在本次选择的生命周期内比较，不随速率结果暴露。 */
-    public interface Identity {}
+    public interface Identity {
+        default Identity persistent() { return this; }
+    }
+
+    /** 持久目标决定是否可采，本次实例决定能否沿用上轮计数。 */
+    public record Instance(Identity persistent, Identity local) implements Identity {
+        public Instance {
+            java.util.Objects.requireNonNull(persistent);
+            java.util.Objects.requireNonNull(local);
+        }
+
+        @Override
+        public String toString() { return "Instance[local]"; }
+    }
 
     public sealed interface Rate permits Missing, Value {}
     public sealed interface Counter permits Missing, Octets {}
@@ -63,6 +76,18 @@ public final class NetworkSampler {
         selectionFailure = initial.rx() instanceof Missing reason ? reason : Missing.INVALID_DATA;
     }
 
+    /** 不在重开时试读，失联后仍以原始记录为准。 */
+    public static NetworkSampler reopen(Identity target, Source source) {
+        return new NetworkSampler(target, source);
+    }
+
+    private NetworkSampler(Identity target, Source source) {
+        selected = java.util.Objects.requireNonNull(target);
+        this.source = source;
+        clock = System::nanoTime;
+        selectionFailure = null;
+    }
+
     public void reset() {
         previous = null;
     }
@@ -75,8 +100,11 @@ public final class NetworkSampler {
         if (current.identity() == null) {
             return missing(current.rx() instanceof Missing reason ? reason : Missing.INVALID_DATA);
         }
-        if (!selected.equals(current.identity())) {
+        if (!selected.equals(current.identity().persistent())) {
             return missing(Missing.TARGET_CHANGED);
+        }
+        if (previous != null && !previous.identity().equals(current.identity())) {
+            reset();
         }
         long now = clock.getAsLong();
         long elapsed = now - previousNanos;

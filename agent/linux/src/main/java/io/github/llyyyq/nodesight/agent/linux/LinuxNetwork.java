@@ -25,33 +25,132 @@ public final class LinuxNetwork {
         String read(String field) throws IOException;
     }
 
-    private record Target(Object key, int index) implements Identity {}
-    private record DirectoryKey(Path location, Object fileKey) {}
+    private record Local(Object key, int index) implements Identity {
+        @Override
+        public String toString() { return "Local[private]"; }
+    }
+
+    private record DirectoryKey(Path location, Object fileKey) {
+        @Override
+        public String toString() { return "DirectoryKey[private]"; }
+    }
+
+    public record Target(String name, int type, String permanentAddress) implements Identity {
+        public Target {
+            if (!validName(name) || type != 1 || permanentAddress == null
+                    || !permanentAddress.matches("[0-9a-f][02468ace](?::[0-9a-f]{2}){5}")
+                    || permanentAddress.equals("00:00:00:00:00:00")) {
+                throw new IllegalArgumentException();
+            }
+        }
+
+        @Override
+        public String toString() { return "Target[private]"; }
+    }
+
+    private interface Query<T> {
+        T apply(Card card) throws IOException;
+    }
+
+    private static boolean validName(String name) {
+        return name != null && name.matches("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}") && !name.equals("lo");
+    }
+
+    public static Target bind(String name) throws IOException {
+        try {
+            return withCard(name, card -> bind(name, card));
+        } catch (IOException | RuntimeException failure) {
+            throw new IOException();
+        }
+    }
+
+    static Target bind(String name, Card card) throws IOException {
+        try {
+            Object key = card.key();
+            String index = card.read("ifindex");
+            var selected = identify(name, card);
+            String flags = card.read("flags");
+            if (key == null || !index.matches("[1-9][0-9]{0,9}") || Long.parseLong(index) > Integer.MAX_VALUE
+                    || !flags.matches("0x[0-9A-Fa-f]{1,8}") || (Integer.parseUnsignedInt(flags.substring(2), 16) & 8) != 0
+                    || !selected.equals(identify(name, card)) || !index.equals(card.read("ifindex"))
+                    || !key.equals(card.key())) {
+                throw new IOException();
+            }
+            return selected;
+        } catch (IOException | RuntimeException failure) {
+            throw new IOException();
+        }
+    }
+
+    private static Target identify(String name, Card card) throws IOException {
+        // NET_ADDR_PERM 表明当前地址由内核标识为永久地址。拒绝随机、继承或手工设置的地址。
+        if (!"1".equals(card.read("type")) || !"0".equals(card.read("addr_assign_type"))) {
+            throw new IllegalArgumentException();
+        }
+        String address = card.read("address");
+        if (!"0".equals(card.read("addr_assign_type"))) {
+            throw new IllegalArgumentException();
+        }
+        return new Target(name, 1, address);
+    }
+
+    public static NetworkSampler reopen(Target target) {
+        return NetworkSampler.reopen(target, () -> withCard(target.name(), card -> verified(target, card)));
+    }
+
+    static NetworkSampler reopen(Target target, Card card) {
+        return NetworkSampler.reopen(target, () -> verified(target, card));
+    }
+
+    private static Reading verified(Target target, Card card) throws IOException {
+        try {
+            if (!target.equals(identify(target.name(), card))) {
+                return Reading.unavailable(Missing.TARGET_CHANGED);
+            }
+            var reading = read(card);
+            if (reading.identity() == null) {
+                return reading;
+            }
+            var local = (Local) reading.identity();
+            if (!target.equals(identify(target.name(), card)) || !local.key().equals(card.key())
+                    || !Integer.toString(local.index()).equals(card.read("ifindex"))) {
+                return Reading.unavailable(Missing.TARGET_CHANGED);
+            }
+            return new Reading(new Instance(target, local), reading.rx(), reading.tx());
+        } catch (IllegalArgumentException changed) {
+            return Reading.unavailable(Missing.TARGET_CHANGED);
+        }
+    }
 
     public static NetworkSampler select(String name) {
-        if (name == null || !name.matches("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}") || name.equals("lo")) {
+        if (!validName(name)) {
             return new NetworkSampler(() -> Reading.unavailable(Missing.INVALID_DATA));
         }
-        return new NetworkSampler(() -> {
-            if (!"Linux".equals(System.getProperty("os.name"))) {
-                return Reading.unavailable(Missing.UNSUPPORTED);
+        return new NetworkSampler(() -> withCard(name, LinuxNetwork::read));
+    }
+
+    private static <T> T withCard(String name, Query<T> query) throws IOException {
+        if (!validName(name) || !"Linux".equals(System.getProperty("os.name"))) {
+            throw new UnsupportedOperationException();
+        }
+        Path link = Path.of("/sys/class/net", name);
+        Path real = link.toRealPath();
+        if (!real.startsWith("/sys/devices") || !real.endsWith(Path.of("net", name))
+                || !"sysfs".equals(Files.getFileStore(real).type())) {
+            throw new UnsupportedOperationException();
+        }
+        try (var stream = Files.newDirectoryStream(real)) {
+            if (!(stream instanceof SecureDirectoryStream<Path> directory)) {
+                throw new UnsupportedOperationException();
             }
-            Path link = Path.of("/sys/class/net", name);
-            Path real = link.toRealPath();
-            if (!real.startsWith("/sys/devices") || !real.endsWith(Path.of("net", name))
-                    || !"sysfs".equals(Files.getFileStore(real).type())) {
-                return Reading.unavailable(Missing.UNSUPPORTED);
-            }
-            try (var stream = Files.newDirectoryStream(real)) {
-                if (!(stream instanceof SecureDirectoryStream<Path> directory)) {
-                    return Reading.unavailable(Missing.UNSUPPORTED);
-                }
-                return read(new Sysfs(link, real, directory));
-            }
-        });
+            return query.apply(new Sysfs(link, real, directory));
+        }
     }
 
     private record Sysfs(Path link, Path real, SecureDirectoryStream<Path> directory) implements Card {
+        @Override
+        public String toString() { return "Sysfs[private]"; }
+
         @Override
         public Object key() throws IOException {
             var opened = directory.getFileAttributeView(BasicFileAttributeView.class).readAttributes().fileKey();
@@ -102,7 +201,7 @@ public final class LinuxNetwork {
         if ((bits & 8) != 0) { // IFF_LOOPBACK
             return Reading.unavailable(Missing.UNSUPPORTED);
         }
-        var target = new Target(key, (int) number);
+        var target = new Local(key, (int) number);
         String state = card.read("operstate");
         if ((bits & 1) == 0 || !(state.equals("up") || state.equals("unknown"))) {
             return new Reading(target, Missing.DOWN, Missing.DOWN);
