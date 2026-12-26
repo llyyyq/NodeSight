@@ -111,7 +111,8 @@ class WindowsDiskTargetTest implements Probe {
 
     private enum Fault {
         NONE, REMOTE, CDROM, RAM, UNKNOWN, ABSENT, REMOVABLE, NAME_FAILURE, INVALID_GUID, ZERO_GUID,
-        OTHER_DENIED, OTHER_IO, OTHER_ZERO, INFO_FAILURE, NO_SERIAL, NO_FS, UNTERMINATED, SERIAL_ONLY, SERIAL_BAD_FS, FS_ONLY
+        OTHER_DENIED, OTHER_IO, OTHER_ZERO, INFO_FAILURE, NO_SERIAL, NO_FS, UNTERMINATED,
+        SERIAL_ONLY, SERIAL_BAD_FS, FS_ONLY, SAME_SERIAL_BAD_FS
     }
 
     private final class Calls extends Win32Probe implements Kernel {
@@ -169,7 +170,7 @@ class WindowsDiskTargetTest implements Probe {
             String fs = switch (active()) {
                 case NO_FS, SERIAL_ONLY -> "";
                 case UNTERMINATED -> "x".repeat(size);
-                case SERIAL_BAD_FS -> "bad/name";
+                case SERIAL_BAD_FS, SAME_SERIAL_BAD_FS -> "bad/name";
                 case FS_ONLY, INFO_FAILURE -> "ReFS";
                 default -> "nTfS";
             };
@@ -190,8 +191,13 @@ class WindowsDiskTargetTest implements Probe {
 
     @ParameterizedTest
     @EnumSource(value = Fault.class, names = {"REMOTE", "CDROM", "RAM", "OTHER_DENIED", "OTHER_IO",
-            "OTHER_ZERO", "SERIAL_ONLY", "SERIAL_BAD_FS", "FS_ONLY"})
+            "OTHER_ZERO", "SERIAL_ONLY", "SERIAL_BAD_FS", "FS_ONLY", "SAME_SERIAL_BAD_FS"})
     void d02LockedConflictCannotRecoverWhenOriginalReturns(Fault fault) {
+        // 同一 GUID 和非零序列号下，完整返回的异名即使不能保存为新记录，也能证明冲突。
+        if (fault == Fault.SAME_SERIAL_BAD_FS) {
+            assertThrows(IllegalArgumentException.class, () -> new Target(original.driveRoot(),
+                    original.volumeGuid(), original.serialNumber(), "bad/name"));
+        }
         for (int stage = 1; stage <= 3; stage++) {
             var calls = new Calls();
             var sampler = reopen(original, calls);
