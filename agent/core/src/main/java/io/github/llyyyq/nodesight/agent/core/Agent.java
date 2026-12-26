@@ -25,18 +25,24 @@ public final class Agent {
     private Agent() {}
 
     public static int start(String[] args, String platform, CpuSampler.Source source, MemorySampler.Source memory) {
+        return start(args, new AgentPlatform<>(platform, BindingStore.CURRENT, source, memory, null, null, null));
+    }
+
+    public static <D extends Record, N extends Record> int start(String[] args, AgentPlatform<D, N> platform) {
         try {
             if ((args.length == 4 || args.length == 5 && "--memory".equals(args[4])) && args[0].equals("bind")) {
+                platform.check(args.length == 5 ? Binding.CPU_MEMORY : Binding.CPU);
                 var console = System.console();
                 require(console != null);
-                bind(Path.of(args[1]), args[2], Path.of(args[3]), platform, args.length == 5,
+                bind(Path.of(args[1]), args[2], Path.of(args[3]), platform.name(), args.length == 5,
                         () -> console.readLine("输入 YES 同意绑定及运行时上报，其他输入取消 > "),
                         () -> console.readPassword("一次性绑定码 > "));
             } else if (args.length == 2 && args[0].equals("run")) {
-                var binding = Binding.load(Path.of(args[1]));
-                Binding.target(binding.center());
+                var saved = platform.store().load(Path.of(args[1]));
+                var binding = saved.binding();
+                platform.check(binding.capabilities());
                 try (var client = client(Base64.getDecoder().decode(binding.certificate()))) {
-                    new Channel(client, binding, new CpuSampler(source), new MemorySampler(memory)).run();
+                    platform.channel(client, saved).run();
                 }
             } else {
                 System.err.println("bind <data-dir> <center-url> <certificate.cer> [--memory] | run <data-dir>");

@@ -47,6 +47,10 @@ public final class BindingStore<D extends Record, N extends Record> {
         this.network = network;
     }
 
+    boolean supports(String name) {
+        return platform == null || platform.equals(name);
+    }
+
     public Saved<D, N> load(Path dir) throws IOException {
         try {
             return decode(Binding.read(dir));
