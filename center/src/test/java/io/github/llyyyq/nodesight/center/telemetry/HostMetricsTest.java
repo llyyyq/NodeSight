@@ -61,6 +61,68 @@ class HostMetricsTest {
         }
     }
 
+    @Test
+    void d06LateIndexFailureRollsBackMigrationAndAllowsRetry() throws Exception {
+        var past = now.minusSeconds(86401);
+        var expired = new CpuSample("d", "s", 1, past, past, 5d, null);
+        var cpu = new CpuSample("d", "s", 2, now, now, 0d, null);
+        var memory = new CpuSample("d", "s", 3, now, now, 1d, null, 5, new Memory(8L, 0L, null));
+        try (var history = open(past)) {
+            assertEquals(STORED, history.append(expired));
+        }
+        try (var history = open(now)) {
+            assertEquals(1, history.cleanup(1));
+            assertEquals(REPLAY, history.append(expired));
+            assertEquals(STORED, history.append(cpu));
+            assertEquals(STORED, history.append(memory));
+            assertEquals(CONFLICT, history.append(new CpuSample("d", "s", 2, now, now, 9d, null)));
+        }
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + db()); var sql = db.createStatement()) {
+            for (var column : columns) {
+                sql.execute("ALTER TABLE cpu_point DROP COLUMN " + column);
+            }
+            // 初始化依次加列、创建 cpu_history、创建 cpu_expiry。只阻断最后一个索引。
+            sql.execute("DROP INDEX cpu_history");
+            sql.execute("DROP INDEX cpu_expiry");
+            sql.execute("CREATE TABLE cpu_expiry(blocker INTEGER)");
+        }
+
+        var failure = assertThrows(SQLException.class, () -> {
+            try (var ignored = open(now)) {
+                fail("Expected cpu_expiry index creation to fail");
+            }
+        });
+        assertTrue(failure.getMessage().contains("cpu_expiry"), failure::getMessage);
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + db()); var sql = db.createStatement()) {
+            try (var rows = sql.executeQuery("PRAGMA table_info(cpu_point)")) {
+                while (rows.next()) {
+                    assertFalse(columns.contains(rows.getString("name")));
+                }
+            }
+            try (var rows = sql.executeQuery("SELECT 1 FROM sqlite_schema WHERE name='cpu_history'")) {
+                assertFalse(rows.next());
+            }
+            try (var rows = sql.executeQuery("SELECT cleared,conflicts,replays FROM cpu_session")) {
+                assertTrue(rows.next());
+                assertEquals(1, rows.getLong("cleared"));
+                assertEquals(1, rows.getLong("conflicts"));
+                assertEquals(1, rows.getLong("replays"));
+                assertFalse(rows.next());
+            }
+            sql.execute("DROP TABLE cpu_expiry");
+        }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try (var history = open(now)) {
+                assertEquals(List.of(cpu, memory), history.history("d", now, now));
+                assertEquals(DUPLICATE, history.append(cpu));
+                assertEquals(DUPLICATE, history.append(memory));
+                assertEquals(REPLAY, history.append(expired));
+                assertEquals(2 + attempt, history.replays("d", "s"));
+                assertEquals(1, history.conflicts("d", "s"));
+            }
+        }
+    }
+
     private CpuSample frame(long seq, HostMetrics host) {
         return new CpuSample("d", "s", seq, now, now, 0d, null, 3, Memory.NONE, host);
     }
