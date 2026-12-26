@@ -278,7 +278,8 @@ public final class LinuxDisk implements DiskSampler.Source {
     static Mount mount(BufferedReader reader, String target) throws IOException {
         String escaped = target.replace("\\", "\\134").replace(" ", "\\040")
                 .replace("\t", "\\011").replace("\n", "\\012");
-        Mount found = null;
+        String[] found = null;
+        boolean duplicate = false;
         for (String line; (line = reader.readLine()) != null;) {
             String[] columns = line.split(" ", 6);
             if (columns.length != 6) {
@@ -287,26 +288,38 @@ public final class LinuxDisk implements DiskSampler.Source {
             if (!escaped.equals(columns[4])) {
                 continue;
             }
-            int separator = columns[5].indexOf(" - ");
-            if (found != null || separator < 0 || !columns[0].matches("[1-9][0-9]*")
-                    || !columns[2].matches("[0-9]+:[0-9]+") || !columns[3].startsWith("/")) {
+            if (!columns[0].matches("[1-9][0-9]*")) {
                 return null;
             }
-            String[] fs = columns[5].substring(separator + 3).split(" ", 3);
-            if (fs.length != 3 || !LOCAL.contains(fs[0]) || !fs[1].startsWith("/dev/")) {
-                return null;
+            // 先识别叠挂，不能让上层不支持的文件系统掩盖实例变化。
+            if (found != null && !found[0].equals(columns[0])) {
+                throw new DiskSampler.TargetChangedException();
             }
-            try {
-                String[] parts = columns[2].split(":");
-                long major = Integer.parseUnsignedInt(parts[0]);
-                long minor = Integer.parseUnsignedInt(parts[1]);
-                long device = ((major & 0xfff) << 8) | ((major & 0xfffff000L) << 32)
-                        | (minor & 0xff) | ((minor & 0xffffff00L) << 12);
-                found = new Mount(Long.parseLong(columns[0]), device, columns[3], fs[0], fs[1]);
-            } catch (NumberFormatException invalid) {
-                return null;
-            }
+            duplicate |= found != null;
+            found = columns;
         }
-        return found;
+        return found == null || duplicate ? null : parseMount(found);
+    }
+
+    private static Mount parseMount(String[] columns) {
+        int separator = columns[5].indexOf(" - ");
+        if (separator < 0 || !columns[0].matches("[1-9][0-9]*")
+                || !columns[2].matches("[0-9]+:[0-9]+") || !columns[3].startsWith("/")) {
+            return null;
+        }
+        String[] fs = columns[5].substring(separator + 3).split(" ", 3);
+        if (fs.length != 3 || !LOCAL.contains(fs[0]) || !fs[1].startsWith("/dev/")) {
+            return null;
+        }
+        try {
+            String[] parts = columns[2].split(":");
+            long major = Integer.parseUnsignedInt(parts[0]);
+            long minor = Integer.parseUnsignedInt(parts[1]);
+            long device = ((major & 0xfff) << 8) | ((major & 0xfffff000L) << 32)
+                    | (minor & 0xff) | ((minor & 0xffffff00L) << 12);
+            return new Mount(Long.parseLong(columns[0]), device, columns[3], fs[0], fs[1]);
+        } catch (NumberFormatException invalid) {
+            return null;
+        }
     }
 }
