@@ -13,7 +13,7 @@ import java.util.Locale;
 import java.util.UUID;
 
 public final class WindowsDisk implements DiskSampler.Source {
-    private interface Kernel extends StdCallLibrary {
+    interface Kernel extends StdCallLibrary {
         Kernel INSTANCE = Native.load("kernel32", Kernel.class);
 
         int GetWindowsDirectoryW(char[] path, int size);
@@ -41,6 +41,9 @@ public final class WindowsDisk implements DiskSampler.Source {
 
     interface Probe {
         Target current(String root) throws IOException;
+        default Target current(String root, Target expected) throws IOException {
+            return current(root);
+        }
         DiskSampler.Value capacity(UUID guid) throws IOException;
     }
 
@@ -97,7 +100,7 @@ public final class WindowsDisk implements DiskSampler.Source {
 
     @Override
     public String identity() throws IOException {
-        var target = probe.current(drive);
+        var target = probe.current(drive, expected);
         return target == null ? null : key(target);
     }
 
@@ -107,7 +110,7 @@ public final class WindowsDisk implements DiskSampler.Source {
 
     @Override
     public DiskSampler.Value capacity(String identity) throws IOException {
-        var target = probe.current(drive);
+        var target = probe.current(drive, expected);
         if (target == null) {
             throw new DiskSampler.IdentityUnavailableException();
         }
@@ -117,15 +120,28 @@ public final class WindowsDisk implements DiskSampler.Source {
         return probe.capacity(target.volumeGuid());
     }
 
-    private static final Probe LOCAL = new Probe() {
-        @Override
-        public Target current(String root) throws IOException {
+    private static final Probe LOCAL = new Win32Probe();
+
+    static class Win32Probe implements Probe {
+        Kernel api() {
             if (!Platform.isWindows()) {
                 throw new UnsupportedOperationException();
             }
+            return Kernel.INSTANCE;
+        }
+
+        int lastError() { return Native.getLastError(); }
+
+        @Override
+        public Target current(String root) throws IOException {
+            return current(root, null);
+        }
+
+        @Override
+        public Target current(String root, Target expected) throws IOException {
             if (root == null) {
                 char[] path = new char[261];
-                int length = Kernel.INSTANCE.GetWindowsDirectoryW(path, path.length);
+                int length = api().GetWindowsDirectoryW(path, path.length);
                 if (length < 3 || length >= path.length) {
                     return null;
                 }
@@ -135,26 +151,49 @@ public final class WindowsDisk implements DiskSampler.Source {
                 return null;
             }
             var mount = new WString(root);
-            int type = Kernel.INSTANCE.GetDriveTypeW(mount);
+            int type = api().GetDriveTypeW(mount);
+            if (expected != null && (type == 4 || type == 5 || type == 6)) {
+                throw new DiskSampler.TargetChangedException();
+            }
             if (type != 2 && type != 3) {
                 return null;
             }
             char[] name = new char[50];
-            if (!Kernel.INSTANCE.GetVolumeNameForVolumeMountPointW(mount, name, name.length)) {
-                throw failure(Native.getLastError());
+            if (!api().GetVolumeNameForVolumeMountPointW(mount, name, name.length)) {
+                throw failure(lastError());
             }
             String guid = Native.toString(name);
             if (!guid.startsWith("\\\\?\\Volume{") || !guid.endsWith("}\\") || guid.length() != 49) {
                 return null;
             }
+            String text = guid.substring(11, 47);
+            UUID id;
+            try {
+                id = UUID.fromString(text);
+            } catch (IllegalArgumentException malformed) {
+                return null;
+            }
+            if (!id.toString().equalsIgnoreCase(text) || id.equals(new UUID(0, 0))) {
+                return null;
+            }
+            // 已确认的冲突不能被后续查询失败或另一字段缺失掩盖。
+            if (expected != null && !expected.volumeGuid().equals(id)) {
+                throw new DiskSampler.TargetChangedException();
+            }
             int[] serial = new int[1];
             char[] fs = new char[64];
-            if (!Kernel.INSTANCE.GetVolumeInformationW(new WString(guid), null, 0, serial, null, null, fs, fs.length)) {
-                throw failure(Native.getLastError());
+            if (!api().GetVolumeInformationW(new WString(guid), null, 0, serial, null, null, fs, fs.length)) {
+                throw failure(lastError());
+            }
+            long number = Integer.toUnsignedLong(serial[0]);
+            String fileSystem = Native.toString(fs);
+            boolean knownFileSystem = !fileSystem.isBlank() && fileSystem.length() < fs.length;
+            if (expected != null && (number != 0 && number != expected.serialNumber()
+                    || knownFileSystem && !expected.fileSystem().equalsIgnoreCase(fileSystem))) {
+                throw new DiskSampler.TargetChangedException();
             }
             try {
-                return new Target(root, UUID.fromString(guid.substring(11, 47)),
-                        Integer.toUnsignedLong(serial[0]), Native.toString(fs));
+                return new Target(root, id, number, fileSystem);
             } catch (IllegalArgumentException invalid) {
                 return null;
             }
@@ -165,14 +204,14 @@ public final class WindowsDisk implements DiskSampler.Source {
             try (var info = new Memory(96)) {
                 info.clear();
                 var guid = new WString("\\\\?\\Volume{" + id + "}\\");
-                int status = Kernel.INSTANCE.GetDiskSpaceInformationW(guid, info);
+                int status = api().GetDiskSpaceInformationW(guid, info);
                 if (status != 0) {
                     throw failure(status);
                 }
                 return decode(info);
             }
         }
-    };
+    }
 
     private static IOException failure(int code) {
         return code == 5 || code == 0x80070005 ? new AccessDeniedException("") : new IOException();
