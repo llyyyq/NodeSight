@@ -12,11 +12,11 @@ import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.EnumSet;
 import java.util.List;
-import java.util.UUID;
+import java.util.Set;
 
 import static io.github.llyyyq.nodesight.agent.core.Protocol.*;
 
-record Binding(String center, String certificate, String deviceId, String credential, List<String> capabilities) {
+public record Binding(String center, String certificate, String deviceId, String credential, List<String> capabilities) {
     static final List<String> CPU = List.of("cpu");
     static final List<String> CPU_MEMORY = List.of("cpu", "memory");
 
@@ -31,13 +31,14 @@ record Binding(String center, String certificate, String deviceId, String creden
         return uri;
     }
 
-    Binding {
+    public Binding {
         capabilities = List.copyOf(capabilities);
-        if (!capabilities.equals(CPU) && !(capabilities.size() == 2 && capabilities.containsAll(CPU_MEMORY))) {
+        if (!capabilities.contains("cpu") || capabilities.size() != Set.copyOf(capabilities).size()
+                || !Set.of("cpu", "memory", "disk", "network", "tcp").containsAll(capabilities)) {
             throw new IllegalArgumentException("Invalid capabilities");
         }
-        if (!UUID.fromString(deviceId).toString().equals(deviceId)
-                || !credential.matches("[a-zA-Z0-9._~+/-]+=*")) {
+        if (deviceId == null || !deviceId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                || credential == null || !credential.matches("[a-zA-Z0-9._~+/-]+=*")) {
             throw new IllegalArgumentException();
         }
     }
@@ -52,28 +53,35 @@ record Binding(String center, String certificate, String deviceId, String creden
     }
 
     static Binding load(Path dir) throws IOException {
-        Path file = destination(dir);
-        permissions(file, false);
-        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            byte[] bytes = input.readNBytes(65537);
-            require(bytes.length <= 65536);
-            var node = JSON.readTree(bytes);
-            require(node.isObject());
-            if (!node.has("capabilities")) {
-                // 仅旧文件允许省略。显式 null 或错误类型不能降级。
-                ((com.fasterxml.jackson.databind.node.ObjectNode) node).putArray("capabilities").add("cpu");
-            }
-            require(node.path("capabilities").isArray());
-            return JSON.treeToValue(node, Binding.class);
-        }
+        // 当前 run 只实现 CPU 和内存，不能以授权子集连接中心。
+        var binding = BindingStore.CURRENT.load(dir).binding();
+        require(CPU_MEMORY.containsAll(binding.capabilities()));
+        return binding;
     }
 
     void save(Path dir) throws IOException {
+        BindingStore.CURRENT.save(dir, this, null, null);
+    }
+
+    private static final int MAX_BYTES = 64 * 1024;
+
+    static byte[] read(Path dir) throws IOException {
+        Path file = destination(dir);
+        permissions(file, false);
+        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] bytes = input.readNBytes(MAX_BYTES + 1);
+            require(bytes.length <= MAX_BYTES);
+            return bytes;
+        }
+    }
+
+    static void publish(Path dir, byte[] bytes) throws IOException {
+        require(bytes.length <= MAX_BYTES);
         Files.createDirectories(dir);
         Path temp = Files.createTempFile(dir, ".binding-", ".tmp");
         try {
             permissions(temp, true);
-            Files.write(temp, JSON.writeValueAsBytes(this), LinkOption.NOFOLLOW_LINKS,
+            Files.write(temp, bytes, LinkOption.NOFOLLOW_LINKS,
                     java.nio.file.StandardOpenOption.WRITE);
             permissions(temp, false);
             // 发布完整文件，目标已存在时原子失败，避免 ATOMIC_MOVE 覆盖已有绑定。
