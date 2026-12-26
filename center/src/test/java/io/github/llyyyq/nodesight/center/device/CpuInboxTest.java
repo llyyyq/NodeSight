@@ -2,6 +2,8 @@ package io.github.llyyyq.nodesight.center.device;
 
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+import io.github.llyyyq.nodesight.center.telemetry.CpuHistory;
+import io.github.llyyyq.nodesight.center.telemetry.MetricStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -40,10 +42,39 @@ class CpuInboxTest {
     };
 
     @Test
+    void d03InjectedStorageClosesExactlyOnceAfterQueueCancellation() {
+        var closes = new java.util.concurrent.atomic.AtomicInteger();
+        MetricStore store = new MetricStore() {
+            public Result append(CpuSample point, java.util.concurrent.locks.Lock lock,
+                                 java.util.function.BooleanSupplier current, Runnable publish) {
+                return fail("cancelled work reached storage");
+            }
+
+            public java.util.List<CpuSample> history(String device, Instant from, Instant to) {
+                return java.util.List.of();
+            }
+
+            public int cleanup(int limit) { return 0; }
+            public int pruneSessions(java.util.function.BiPredicate<String, String> active) { return 0; }
+            public void close() { closes.incrementAndGet(); }
+        };
+        var inbox = new CpuInbox(store, clock, System::nanoTime);
+        try (inbox) {
+            inbox.attach(a, true);
+            inbox.authorizing(true);
+            var waiting = inbox.offer(a, point(a, 1), 0);
+            inbox.close();
+            assertEquals(REJECTED, waiting.join().status());
+            assertEquals(REJECTED, inbox.offer(a, point(a, 2), 1).join().status());
+        }
+        assertEquals(1, closes.get());
+    }
+
+    @Test
     void d04AuthorizationPreemptsWaitingWorkAndFailedDeviceDoesNotBlockNext() throws Exception {
         release.countDown();
         var path = dir.resolve("state.db");
-        try (var inbox = new CpuInbox(path, clock, System::nanoTime);
+        try (var inbox = new CpuInbox(new CpuHistory(path, clock, p -> true), clock, System::nanoTime);
              var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path);
              var sql = db.createStatement()) {
             inbox.attach(a, true);
@@ -71,7 +102,8 @@ class CpuInboxTest {
 
     @Test
     void d04PauseResumeBetweenCheckAndCommitInvalidatesQueuedAndInFlight() throws Exception {
-        try (var inbox = new CpuInbox(dir.resolve("state.db"), clock, System::nanoTime)) {
+        try (var inbox = new CpuInbox(new CpuHistory(dir.resolve("state.db"), clock, p -> true),
+                clock, System::nanoTime)) {
             inbox.attach(a, true);
             inbox.attach(b, true);
             var first = inbox.offer(a, point(a, 1), 0);
@@ -101,7 +133,8 @@ class CpuInboxTest {
 
     @Test
     void d03ReplacementDuringTransactionRollsBackAndOldDisconnectIsHarmless() throws Exception {
-        try (var inbox = new CpuInbox(dir.resolve("state.db"), clock, System::nanoTime)) {
+        try (var inbox = new CpuInbox(new CpuHistory(dir.resolve("state.db"), clock, p -> true),
+                clock, System::nanoTime)) {
             inbox.attach(a, true);
             var pending = inbox.offer(a, point(a, 1), 0);
             assertTrue(inserting.await(3, TimeUnit.SECONDS));

@@ -167,13 +167,17 @@ final class DeviceStore implements AutoCloseable {
         }
     }
 
-    Optional<State> authenticate(String id, byte[] hash) {
+    record Authorization(State state, List<String> metrics) {}
+
+    Optional<Authorization> authenticate(String id, byte[] hash) {
         try (var sql = reader.prepareStatement(
-                "SELECT state, credential_hash FROM devices WHERE id=? AND state IN ('ACTIVE','PAUSED')")) {
+                "SELECT state, credential_hash, capabilities FROM devices WHERE id=? AND state IN ('ACTIVE','PAUSED')")) {
             sql.setString(1, id);
             try (var row = sql.executeQuery()) {
                 if (row.next() && MessageDigest.isEqual(row.getBytes(2), hash)) {
-                    return Optional.of(State.valueOf(row.getString(1)));
+                    var bound = List.of(row.getString(3).split(","));
+                    var metrics = List.of("cpu", "memory").stream().filter(bound::contains).toList();
+                    return Optional.of(new Authorization(State.valueOf(row.getString(1)), metrics));
                 }
                 return Optional.empty();
             }

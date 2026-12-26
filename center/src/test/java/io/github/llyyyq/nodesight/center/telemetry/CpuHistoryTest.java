@@ -10,7 +10,7 @@ import io.github.llyyyq.nodesight.center.device.DeviceRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import static io.github.llyyyq.nodesight.center.telemetry.CpuHistory.Result.*;
+import static io.github.llyyyq.nodesight.center.telemetry.MetricStore.Result.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CpuHistoryTest {
@@ -49,6 +49,9 @@ class CpuHistoryTest {
         }
         try (var db = DriverManager.getConnection("jdbc:sqlite:" + db()); var sql = db.createStatement()) {
             sql.execute("ALTER TABLE cpu_point DROP COLUMN epoch");
+            sql.execute("ALTER TABLE cpu_point DROP COLUMN memory_total");
+            sql.execute("ALTER TABLE cpu_point DROP COLUMN memory_available");
+            sql.execute("ALTER TABLE cpu_point DROP COLUMN memory_missing");
         }
         try (var history = open(now)) {
             assertEquals(original, history.latest("d", "s").orElseThrow());
@@ -58,6 +61,56 @@ class CpuHistoryTest {
         }
         try (var history = open(now)) {
             assertEquals(original, history.latest("d", "s").orElseThrow());
+        }
+    }
+
+    @Test
+    void d06MemoryMigrationKeepsCpuEpochAndCounters() throws Exception {
+        var old = new CpuSample("d", "s", 3, now, now, 0d, null, 5);
+        try (var history = open(now)) {
+            assertEquals(STORED, history.append(old));
+            assertEquals(CONFLICT, history.append(sample(3, now, 4)));
+        }
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + db()); var sql = db.createStatement()) {
+            sql.execute("ALTER TABLE cpu_point DROP COLUMN memory_total");
+            sql.execute("ALTER TABLE cpu_point DROP COLUMN memory_available");
+            sql.execute("ALTER TABLE cpu_point DROP COLUMN memory_missing");
+        }
+        try (var history = open(now)) {
+            assertEquals(List.of(old), history.history("d", Instant.EPOCH, now));
+            assertEquals(1, history.conflicts("d", "s"));
+            assertEquals(DUPLICATE, history.append(old));
+            var added = new CpuSample("d", "s", 3, now, now, 0d, null, 5, new Memory(8L, 4L, null));
+            assertEquals(CONFLICT, history.append(added));
+            assertEquals(2, history.conflicts("d", "s"));
+        }
+    }
+
+    @Test
+    void d06JointInsertRollsBackAndCleanupPreservesWatermarkAcrossRestart() throws Exception {
+        var frame = new CpuSample("d", "s", 12, now, now, 0d, null, 3, new Memory(8L, 0L, null));
+        try (var history = open(now); var db = DriverManager.getConnection("jdbc:sqlite:" + db());
+             var sql = db.createStatement()) {
+            sql.execute("""
+                    CREATE TRIGGER fail_frame AFTER INSERT ON cpu_point WHEN NEW.memory_available=0
+                    BEGIN SELECT RAISE(ABORT,'rollback'); END
+                    """);
+            assertThrows(SQLException.class, () -> history.append(frame));
+            assertTrue(history.history("d", Instant.EPOCH, now).isEmpty());
+            sql.execute("DROP TRIGGER fail_frame");
+            assertEquals(STORED, history.append(frame));
+        }
+        var edge = now.plusSeconds(86400);
+        try (var history = open(edge)) {
+            assertEquals(List.of(frame), history.history("d", Instant.EPOCH, edge));
+        }
+        try (var history = open(edge.plusNanos(1))) {
+            assertTrue(history.history("d", Instant.EPOCH, edge.plusNanos(1)).isEmpty());
+            assertEquals(1, history.cleanup(1));
+        }
+        try (var history = open(edge.plusSeconds(1))) {
+            assertEquals(REPLAY, history.append(frame));
+            assertEquals(1, history.replays("d", "s"));
         }
     }
 

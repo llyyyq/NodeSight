@@ -44,6 +44,8 @@ public interface DeviceAccess {
 
     record Permission(State state, long epoch) {}
 
+    List<String> metricCapabilities(DeviceSessions.Session session);
+
     Optional<Permission> heartbeatPermission(DeviceSessions.Session session, Instant at, long nanos);
 
     enum MetricResult { ACCEPTED, DUPLICATE, CONFLICT, PAUSED, PERMIT_EXPIRED, STALE_EXPIRED, BUSY, STORAGE_ERROR, REJECTED }

@@ -1,5 +1,6 @@
 package io.github.llyyyq.nodesight.center.transport;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.llyyyq.nodesight.center.telemetry.CpuHistory;
@@ -23,6 +24,7 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
@@ -43,6 +45,25 @@ class DeviceAccessIntegrationTest {
     @BeforeAll
     static void generate(@TempDir Path directory) throws Exception {
         certificate = TestCertificate.create(directory);
+    }
+
+    @Test
+    void d01FailedWelcomeAbortsUnclaimedSocketWithoutHidingMismatch(@TempDir Path dir) throws Exception {
+        try (var registry = DeviceRegistry.open(dir.resolve("db")); var client = certificate.client();
+             var server = start(registry)) {
+            var network = new Network(client, server.port());
+            var device = network.bind(registry.issue("welcome").code());
+            var peer = new WebSocketPeer();
+            peer.socket = network.headers(device).buildAsync(network.endpoint(""), peer).get(5, TimeUnit.SECONDS);
+            try {
+                var mismatch = new Registration("unexpected-device", "");
+                var error = assertThrows(AssertionError.class, () -> network.welcome(peer, mismatch));
+                assertTrue(error.getMessage().contains("unexpected-device"));
+                assertTrue(peer.socket.isOutputClosed(), "unclaimed socket still open");
+            } finally {
+                peer.socket.abort();
+            }
+        }
     }
 
     @Test
@@ -408,11 +429,11 @@ class DeviceAccessIntegrationTest {
         }
     }
 
-    private static ObjectNode metric(Connection c) throws Exception {
+    static ObjectNode metric(Connection c) throws Exception {
         return metric(c, "metric-v2.json");
     }
 
-    private static ObjectNode metric(Connection c, String example) throws Exception {
+    static ObjectNode metric(Connection c, String example) throws Exception {
         var path = Path.of("../contracts/examples", example);
         var point = (ObjectNode) JSON.readTree(Files.readString(path));
         return point.put("deviceId", c.deviceId).put("sessionId", c.sessionId.toString());
@@ -492,19 +513,27 @@ class DeviceAccessIntegrationTest {
         return DeviceServer.start(registry, certificate.keyStore(), certificate.password(), 0);
     }
 
-    private record Network(HttpClient client, int port) {
+    record Network(HttpClient client, int port) {
         HttpRequest bindRequest(String code) {
+            return bindRequest(code, List.of("cpu"));
+        }
+
+        HttpRequest bindRequest(String code, List<String> capabilities) {
             return HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/api/v1/devices/bind"))
                     .timeout(Duration.ofSeconds(5))
                     .header("Authorization", "Bearer " + code)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString("""
-                            {"platform":"linux","capabilities":["cpu"]}
-                            """)).build();
+                            {"platform":"linux","capabilities":%s}
+                            """.formatted(JSON.valueToTree(capabilities).toString()))).build();
         }
 
         Registration bind(String code) throws Exception {
-            var response = client.send(bindRequest(code), HttpResponse.BodyHandlers.ofString());
+            return bind(code, List.of("cpu"));
+        }
+
+        Registration bind(String code, List<String> capabilities) throws Exception {
+            var response = client.send(bindRequest(code, capabilities), HttpResponse.BodyHandlers.ofString());
             assertEquals(201, response.statusCode());
             return JSON.readValue(response.body(), Registration.class);
         }
@@ -528,14 +557,34 @@ class DeviceAccessIntegrationTest {
         Connection connect(Registration device) throws Exception {
             var peer = new WebSocketPeer();
             peer.socket = headers(device).buildAsync(endpoint(""), peer).get(5, TimeUnit.SECONDS);
-            var message = peer.read();
-            assertEquals("connected", message.path("type").asText());
-            assertEquals(device.deviceId(), message.path("deviceId").asText());
-            return new Connection(peer, device.deviceId(), UUID.fromString(message.path("sessionId").asText()));
+            return welcome(peer, device);
+        }
+
+        Connection welcome(WebSocketPeer peer, Registration device) throws Exception {
+            try {
+                var message = peer.read();
+                assertEquals("connected", message.path("type").asText());
+                assertEquals(device.deviceId(), message.path("deviceId").asText());
+                return new Connection(peer, device.deviceId(), UUID.fromString(message.path("sessionId").asText()),
+                        message.path("metricCapabilities"));
+            } catch (Exception | Error failure) {
+                try {
+                    peer.socket.abort();
+                } catch (RuntimeException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
         }
     }
 
-    private record Connection(WebSocketPeer peer, String deviceId, UUID sessionId) {
+    record Connection(WebSocketPeer peer, String deviceId, UUID sessionId,
+                      JsonNode metricCapabilities) implements AutoCloseable {
+        @Override
+        public void close() {
+            peer.socket.abort();
+        }
+
         void state(String expected, long epoch) throws Exception {
             var push = peer.read();
             assertEquals("deviceState", push.path("type").asText());

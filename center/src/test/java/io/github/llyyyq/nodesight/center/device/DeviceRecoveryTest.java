@@ -1,6 +1,7 @@
 package io.github.llyyyq.nodesight.center.device;
 
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+import io.github.llyyyq.nodesight.center.telemetry.Memory;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.io.TempDir;
 import static io.github.llyyyq.nodesight.center.device.DeviceAccess.State.*;
 import static io.github.llyyyq.nodesight.center.device.HeartbeatStatus.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 class DeviceRecoveryTest {
     @TempDir
@@ -75,6 +77,71 @@ class DeviceRecoveryTest {
     }
 
     @Test
+    void d02IndependentFreshnessIgnoresLateSamplesAndNeverRevivesEarlierEpoch() throws Exception {
+        var complete = new Memory(8L, 2L, null);
+        var partial = new Memory(16L, null, Memory.Missing.UNAVAILABLE);
+        var absent = new Memory(null, null, Memory.Missing.PERMISSION_DENIED);
+        DeviceAccess.Registration device;
+        try (var registry = open()) {
+            device = bind(registry);
+            var id = device.deviceId();
+            var session = connect(registry, device);
+            registry.heartbeat(session);
+            long origin = nanos.get();
+            send(registry, session, 1, 1, 0d, partial);
+            assertEquals("MISSING", registry.cpu(id).memoryStatus());
+            assertNull(registry.cpu(id).lastMemoryAt());
+            nanos.set(origin + SECONDS.toNanos(5));
+            send(registry, session, 2, 1, null, complete);
+            var first = clock.instant();
+            nanos.set(origin + SECONDS.toNanos(15) + 1);
+            send(registry, session, 4, 1, null, absent);
+            send(registry, session, 3, 1, 99d, new Memory(1L, 0L, null));
+            assertEquals("STALE", registry.cpu(id).status());
+            assertEquals(0d, registry.cpu(id).percent());
+            assertEquals("FRESH", registry.cpu(id).memoryStatus());
+            assertEquals(absent, registry.cpu(id).memory());
+            assertEquals(first, registry.cpu(id).lastMemoryAt());
+            nanos.set(origin + SECONDS.toNanos(20));
+            registry.heartbeat(session);
+            send(registry, session, 5, 1, 88d, partial);
+            assertEquals("FRESH", registry.cpu(id).memoryStatus());
+            nanos.incrementAndGet();
+            assertEquals("STALE", registry.cpu(id).memoryStatus());
+            assertEquals("FRESH", registry.cpu(id).status());
+            send(registry, session, 6, 1, 30d, complete);
+            assertTrue(registry.pause(id));
+            assertEquals("STALE", registry.cpu(id).memoryStatus());
+            assertTrue(registry.resume(id));
+            send(registry, session, 7, 3, 80d, absent);
+            assertEquals("STALE", registry.cpu(id).memoryStatus());
+            assertEquals("FRESH", registry.cpu(id).status());
+            send(registry, session, 8, 3, null, complete);
+            assertEquals("FRESH", registry.cpu(id).memoryStatus());
+            nanos.addAndGet(SECONDS.toNanos(25));
+            send(registry, session, 9, 3, 1d, complete);
+            nanos.addAndGet(SECONDS.toNanos(5));
+            assertEquals("STALE", registry.cpu(id).memoryStatus());
+        }
+        try (var registry = open()) {
+            var next = connect(registry, device);
+            assertEquals(List.of("cpu", "memory"), registry.metricCapabilities(next));
+            assertEquals("MISSING", registry.cpu(device.deviceId()).memoryStatus());
+            var history = registry.history(device.deviceId(), 15);
+            assertEquals(9, history.size());
+            assertEquals(complete, history.getLast().memory());
+            assertEquals(3, history.getLast().epoch());
+        }
+    }
+
+    private void send(DeviceRegistry registry, DeviceSessions.Session session, long seq, long epoch,
+                      Double value, Memory memory) throws Exception {
+        var point = new CpuSample(session.deviceId(), session.sessionId().toString(), seq, clock.instant(),
+                clock.instant(), value, value == null ? CpuSample.Missing.NO_INTERVAL : null, epoch, memory);
+        assertEquals(DeviceAccess.MetricResult.ACCEPTED, registry.metric(session, point, nanos.get()).get().status());
+    }
+
+    @Test
     void cpuFreshnessUsesReceiptAndNeverRenewsHeartbeat() throws Exception {
         try (var registry = open()) {
             var device = bind(registry);
@@ -112,7 +179,7 @@ class DeviceRecoveryTest {
     }
 
     private DeviceAccess.Registration bind(DeviceRegistry registry) {
-        return registry.bind(registry.issue("one").code(), "linux", List.of()).orElseThrow();
+        return registry.bind(registry.issue("one").code(), "linux", List.of("cpu", "memory")).orElseThrow();
     }
 
     private DeviceSessions.Session connect(DeviceRegistry registry, DeviceAccess.Registration device) {

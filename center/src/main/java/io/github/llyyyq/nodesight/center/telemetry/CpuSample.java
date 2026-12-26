@@ -4,7 +4,12 @@ import java.time.Instant;
 import java.util.Objects;
 
 public record CpuSample(String deviceId, String sessionId, long sequence, Instant sampledAt,
-                        Instant receivedAt, Double cpuPercent, Missing missing, long epoch) {
+                        Instant receivedAt, Double cpuPercent, Missing missing, long epoch, Memory memory) {
+    public CpuSample(String deviceId, String sessionId, long sequence, Instant sampledAt,
+                     Instant receivedAt, Double cpuPercent, Missing missing, long epoch) {
+        this(deviceId, sessionId, sequence, sampledAt, receivedAt, cpuPercent, missing, epoch, Memory.NONE);
+    }
+
     public CpuSample(String deviceId, String sessionId, long sequence, Instant sampledAt,
                      Instant receivedAt, Double cpuPercent, Missing missing) {
         this(deviceId, sessionId, sequence, sampledAt, receivedAt, cpuPercent, missing, 1);
@@ -16,6 +21,7 @@ public record CpuSample(String deviceId, String sessionId, long sequence, Instan
         if (deviceId == null || deviceId.isBlank() || sessionId == null || sessionId.isBlank() || sequence <= 0 || epoch <= 0) {
             throw new IllegalArgumentException("Invalid CPU sample identity");
         }
+        Objects.requireNonNull(memory);
         Objects.requireNonNull(sampledAt);
         Objects.requireNonNull(receivedAt);
         if ((cpuPercent == null) == (missing == null)) {
@@ -38,6 +44,6 @@ public record CpuSample(String deviceId, String sessionId, long sequence, Instan
 
     boolean samePayload(CpuSample other) {
         return epoch == other.epoch && sampledAt.equals(other.sampledAt) && Objects.equals(cpuPercent, other.cpuPercent)
-                && missing == other.missing;
+                && missing == other.missing && memory.equals(other.memory);
     }
 }

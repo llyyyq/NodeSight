@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.llyyyq.nodesight.center.device.DeviceAccess;
 import io.github.llyyyq.nodesight.center.telemetry.CpuSample;
+import io.github.llyyyq.nodesight.center.telemetry.Memory;
 import io.github.llyyyq.nodesight.center.device.DeviceSessions.Session;
 import io.javalin.config.RoutesConfig;
 import io.javalin.http.Context;
@@ -377,7 +378,8 @@ final class DeviceRoutes {
                 return;
             }
             connection.send(ctx, JSON.writeValueAsString(Map.of("type", "connected", "deviceId", session.deviceId(),
-                    "sessionId", session.sessionId())), true, connection::welcomeSent);
+                    "sessionId", session.sessionId(), "metricCapabilities", access.metricCapabilities(session))),
+                    true, connection::welcomeSent);
         } catch (IOException | RuntimeException failure) {
             internalError(ctx);
         }
@@ -474,7 +476,36 @@ final class DeviceRoutes {
         }
         return new CpuSample(session.deviceId(), session.sessionId().toString(), sequence.longValue(),
                 Instant.parse(sampled), receivedAt, value == null ? null : value.doubleValue(),
-                reason == null ? null : CpuSample.Missing.valueOf(reason.textValue()), epoch.longValue());
+                reason == null ? null : CpuSample.Missing.valueOf(reason.textValue()), epoch.longValue(),
+                parseMemory(metrics, reasons));
+    }
+
+    private static Memory parseMemory(JsonNode metrics, JsonNode reasons) {
+        if (metrics.has("memoryUsedPercent") || reasons.has("memoryUsedPercent") || metrics.has("memory")
+                || reasons.has("memoryTotalBytes")) {
+            throw new IllegalArgumentException();
+        }
+        Long total = bytes(metrics.get("memoryTotalBytes"));
+        Long available = bytes(metrics.get("memoryAvailableBytes"));
+        String key = total == null ? "memory" : "memoryAvailableBytes";
+        if (reasons.has(total == null ? "memoryAvailableBytes" : "memory")) {
+            throw new IllegalArgumentException();
+        }
+        var reason = reasons.get(key);
+        if (reason != null && !reason.isTextual()) {
+            throw new IllegalArgumentException();
+        }
+        return new Memory(total, available, reason == null ? null : Memory.Missing.valueOf(reason.textValue()));
+    }
+
+    private static Long bytes(JsonNode value) {
+        if (value == null) {
+            return null;
+        }
+        if (!value.isIntegralNumber() || !value.canConvertToLong()) {
+            throw new IllegalArgumentException();
+        }
+        return value.longValue();
     }
 
     private void processHeartbeat(WsContext ctx, Connection connection, PendingHeartbeat beat) {
